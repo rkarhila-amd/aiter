@@ -979,23 +979,24 @@ def compile_pa_decode_pingpong(
         # The next task's ring fill reuses the merge scratch.
         gpu.barrier()
 
+    @flyc.jit
     def _run_planned(
-        pmax_ptr,
-        psum_ptr,
-        pout_ptr,
-        query_ptr,
-        key_cache_ptr,
-        value_cache_ptr,
-        block_tables_ptr,
-        max_blocks_per_seq,
-        stride_q_row,
-        stride_q_head,
-        work_info_ptr,
-        work_capacity,
-        query_map_ptr,
-        out_ptr,
-        k_descale_ptr,
-        v_descale_ptr,
+        pmax_ptr: fx.Pointer,
+        psum_ptr: fx.Pointer,
+        pout_ptr: fx.Pointer,
+        query_ptr: fx.Pointer,
+        key_cache_ptr: fx.Pointer,
+        value_cache_ptr: fx.Pointer,
+        block_tables_ptr: fx.Pointer,
+        max_blocks_per_seq: fx.Int32,
+        stride_q_row: fx.Int32,
+        stride_q_head: fx.Int32,
+        work_info_ptr: fx.Pointer,
+        work_capacity: fx.Int32,
+        query_map_ptr: fx.Pointer,
+        out_ptr: fx.Pointer,
+        k_descale_ptr: fx.Pointer,
+        v_descale_ptr: fx.Pointer,
     ):
         work = fx.recast_iter(fx.Int32, work_info_ptr)
 
@@ -1115,21 +1116,22 @@ def compile_pa_decode_pingpong(
                     v_descale_ptr,
                 )
 
+    @flyc.jit
     def _run_window(
-        out_ptr,
-        query_ptr,
-        key_cache_ptr,
-        value_cache_ptr,
-        block_tables_ptr,
-        max_blocks_per_seq,
-        stride_q_row,
-        stride_q_head,
-        contexts_ptr,
-        sinks_ptr,
-        query_map_ptr,
-        num_kv_heads,
-        k_descale_ptr,
-        v_descale_ptr,
+        out_ptr: fx.Pointer,
+        query_ptr: fx.Pointer,
+        key_cache_ptr: fx.Pointer,
+        value_cache_ptr: fx.Pointer,
+        block_tables_ptr: fx.Pointer,
+        max_blocks_per_seq: fx.Int32,
+        stride_q_row: fx.Int32,
+        stride_q_head: fx.Int32,
+        contexts_ptr: fx.Pointer,
+        sinks_ptr: fx.Pointer,
+        query_map_ptr: fx.Pointer,
+        num_kv_heads: fx.Int32,
+        k_descale_ptr: fx.Pointer,
+        v_descale_ptr: fx.Pointer,
     ):
         seq = fx.Int32(fx.block_idx.x)
         context = _uni(
