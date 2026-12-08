@@ -558,23 +558,27 @@ def compile_pa_decode_pingpong(
             s_acc = [[None] * CH for _ in range_constexpr(M)]
 
             def k_chunk(c):
-                if const_expr(IS_FP8 and not skip_k_convert):
-                    unit_f32 = fx.Float32(1.0)
+                if const_expr(IS_FP8):
+                    if const_expr(not skip_k_convert):
+                        unit_f32 = fx.Float32(1.0)
                     ops = []
                     for kk in range_constexpr(KK):
                         words = lds.load(k_stage[kk % 2] + k_imm[c][kk], fx.Int32, 2)
-                        i32s = []
-                        for w in range_constexpr(2):
-                            for hi in (False, True):
-                                pr = fx.Vector(
-                                    fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-                                        T.vec(2, T.bf16),
-                                        words[w].ir_value(),
-                                        unit_f32.ir_value(),
-                                        hi,
+                        if const_expr(skip_k_convert):
+                            i32s = [words[0], words[1], words[0], words[1]]
+                        else:
+                            i32s = []
+                            for w in range_constexpr(2):
+                                for hi in (False, True):
+                                    pr = fx.Vector(
+                                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
+                                            T.vec(2, T.bf16),
+                                            words[w].ir_value(),
+                                            unit_f32.ir_value(),
+                                            hi,
+                                        )
                                     )
-                                )
-                                i32s.append(pr.bitcast(fx.Int32)[0])
+                                    i32s.append(pr.bitcast(fx.Int32)[0])
                         ops.append(
                             fx.Vector.from_elements(i32s, dtype=fx.Int32).bitcast(
                                 fx.BFloat16
