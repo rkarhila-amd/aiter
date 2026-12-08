@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 
-"""Ping-pong PA decode tile kernel for gfx950 BF16 linear KV.
+"""Ping-pong PA decode tile kernel for gfx950 BF16 / FP8 linear KV.
 
 One CTA owns a task's full query block (``query_length * 16`` rows of one KV
 head) and streams 64-token K/V tiles into an LDS ring by async DMA. Its waves
@@ -22,6 +22,7 @@ from functools import cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.aot_launch import aot_factory
 
@@ -71,6 +72,7 @@ def compile_pa_decode_pingpong(
     seq_query_length=0,
     direct_output=False,
     pair_ctas=False,
+    kv_dtype="bf16",
 ):
     """The tile kernel's launch for one geometry.
 
@@ -94,6 +96,8 @@ def compile_pa_decode_pingpong(
     ``pair_ctas`` (planned launches) gives each CTA two adjacent work slots and
     runs a sequence's adjacent tasks as one range.
     """
+    assert kv_dtype in ("bf16", "fp8"), f"unsupported kv_dtype: {kv_dtype}"
+    IS_FP8 = kv_dtype == "fp8"
     assert block_size % TILE == 0 and block_size & (block_size - 1) == 0
     # Windows and varlen query blocks reuse KV across CTAs, so keep it cacheable.
     dma_aux = 0 if window or varlen else 2
@@ -109,6 +113,7 @@ def compile_pa_decode_pingpong(
     NWAVES = R * S
     # Staggered prefill: two groups of one wave per SIMD, alternating tiles.
     stagger = NWAVES == 8 and S == 1
+    assert not (IS_FP8 and stagger), "fp8 KV is not supported with staggered prefill"
     # Four 40 KiB D192/V128 stages fill gfx950's 160 KiB LDS; a window's few
     # tiles gain nothing from a deeper ring, which the stagger still needs.
     stages = 4 if stagger else 2 if window else 3
@@ -121,13 +126,15 @@ def compile_pa_decode_pingpong(
     DIRECT = bool(direct_output) and bool(varlen) and not window
     PAIR = bool(pair_ctas) and not (window or DIRECT)
 
-    K_ROW = D * 2
-    V_ROW = DV * 2
-    K_CPR = D // 8
-    V_CPR = DV // 8
+    K_ROW = D if IS_FP8 else D * 2
+    V_ROW = DV if IS_FP8 else DV * 2
+    V_BF16_ROW = DV * 2
+    K_CPR = D // 16 if IS_FP8 else D // 8
+    V_CPR = DV // 16 if IS_FP8 else DV // 8
     K_STAGE = TILE * K_ROW
-    V_STAGE = TILE * V_ROW
-    STAGE = K_STAGE + V_STAGE
+    V_FP8_STAGE = TILE * V_ROW if IS_FP8 else 0
+    V_STAGE = TILE * V_BF16_ROW
+    STAGE = K_STAGE + V_FP8_STAGE + V_STAGE
     # Waves form ISSUERS groups that take turns per tile; a group's previous
     # tile is its only one in flight when it waits, so vmcnt(0) covers exactly
     # that tile.
@@ -135,10 +142,14 @@ def compile_pa_decode_pingpong(
     LEAD = stages - 1
     GROUP_WAVES = NWAVES // ISSUERS
     assert GROUP_WAVES * ISSUERS == NWAVES, "issuer groups must split the waves"
-    K_COPIES = TILE * K_CPR // WAVE // GROUP_WAVES
-    V_COPIES = TILE * V_CPR // WAVE // GROUP_WAVES
-    assert K_COPIES * WAVE * GROUP_WAVES == TILE * K_CPR
-    assert V_COPIES * WAVE * GROUP_WAVES == TILE * V_CPR
+    K_WAVE_COPIES = TILE * K_CPR // WAVE
+    V_WAVE_COPIES = TILE * V_CPR // WAVE
+    assert K_WAVE_COPIES * WAVE == TILE * K_CPR
+    assert V_WAVE_COPIES * WAVE == TILE * V_CPR
+    K_EXACT = K_WAVE_COPIES % GROUP_WAVES == 0
+    V_EXACT = V_WAVE_COPIES % GROUP_WAVES == 0
+    K_COPIES = K_WAVE_COPIES // GROUP_WAVES if K_EXACT else -(-K_WAVE_COPIES // GROUP_WAVES)
+    V_COPIES = V_WAVE_COPIES // GROUP_WAVES if V_EXACT else -(-V_WAVE_COPIES // GROUP_WAVES)
     KK = D // 32
     NB = DV // 16
     TILES_PER_PLAN = KV_COMPUTE_BLOCK // TILE
@@ -159,7 +170,7 @@ def compile_pa_decode_pingpong(
         nhd_layout = False
 
     kernel_name = (
-        f"pa_decode_pingpong_kvbf16_d{D}_v{DV}_bs{block_size}_gqa{GQA}_mtp{QLEN}"
+        f"pa_decode_pingpong_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}_mtp{QLEN}"
         f"_m{M}r{R}c{CH}_s{stages}"
     )
     # Online-softmax state: [m (M), l (M), O (M * NB)].
@@ -201,6 +212,8 @@ def compile_pa_decode_pingpong(
         out_ptr: fx.Pointer,
         sinks_ptr: fx.Pointer,
         num_kv_heads: fx.Int32,
+        k_descale_ptr: fx.Pointer,
+        v_descale_ptr: fx.Pointer,
     ):
         lds = PaDecodeLds(_LdsTraits, SharedStorage)
         lds.allocate()
@@ -224,6 +237,26 @@ def compile_pa_decode_pingpong(
         grp = issuer
         neg_inf = fx.Float32(float("-inf"))
         zero = fx.Float32(0.0)
+        if const_expr(IS_FP8):
+            k_descale_f32 = _uni(
+                fx.Int32(
+                    fx.ptr_load(
+                        fx.recast_iter(fx.Int32, k_descale_ptr),
+                        result_type=fx.Vector.make_type(1, fx.Int32),
+                    )[0]
+                )
+            ).bitcast(fx.Float32)
+            v_descale_f32 = _uni(
+                fx.Int32(
+                    fx.ptr_load(
+                        fx.recast_iter(fx.Int32, v_descale_ptr),
+                        result_type=fx.Vector.make_type(1, fx.Int32),
+                    )[0]
+                )
+            ).bitcast(fx.Float32)
+        else:
+            k_descale_f32 = fx.Float32(1.0)
+            v_descale_f32 = fx.Float32(1.0)
         # Query of each of the wave's M tiles; padded tiles reuse the last query.
         queries = [rb * M + m for m in range_constexpr(M)]
         if const_expr(varlen):
@@ -285,20 +318,38 @@ def compile_pa_decode_pingpong(
 
         # DMA copy i of a stage writes LDS bytes [1024 i, 1024 i + 1024); lane l
         # fetches the global chunk the swizzle stores at chunk 64 i + l. K rows
-        # have 24 chunks, so FlyDSL's power-of-two SwizzleType cannot express
-        # this map; V uses the matching explicit map to share one DMA schedule.
-        def dma_offsets(copies, cpr, tok_bytes, swizzle):
+        # have 24 chunks (bf16) or 12 chunks (fp8), so FlyDSL's power-of-two
+        # SwizzleType cannot express this map; V uses the matching explicit map
+        # to share one DMA schedule.
+        def dma_offsets(copies, cpr, tok_bytes, swizzle, exact):
             offs = []
             for j in range_constexpr(copies):
-                pos = (group_warp * copies + j) * WAVE + lane
+                wave_idx = (
+                    (group_warp * copies + j)
+                    if exact
+                    else (j * GROUP_WAVES + group_warp)
+                )
+                pos = wave_idx * WAVE + lane
                 tok = pos // cpr
                 offs.append(tok * tok_bytes + ((pos % cpr) ^ swizzle(tok)) * 16)
             return offs
 
-        k_voff = dma_offsets(K_COPIES, K_CPR, k_tok_bytes, lambda t: (t >> 1) & 7)
-        v_voff = dma_offsets(V_COPIES, V_CPR, v_tok_bytes, lambda t: (t & 7) << 1)
+        k_voff = dma_offsets(
+            K_COPIES,
+            K_CPR,
+            k_tok_bytes,
+            (lambda t: (t >> 1) & 3) if IS_FP8 else (lambda t: (t >> 1) & 7),
+            K_EXACT,
+        )
+        v_voff = dma_offsets(
+            V_COPIES,
+            V_CPR,
+            v_tok_bytes,
+            (lambda t: t & 7) if IS_FP8 else (lambda t: (t & 7) << 1),
+            V_EXACT,
+        )
 
-        def dma_fire(addr, nbytes, voffs, copies, lds_off):
+        def dma_fire(addr, nbytes, voffs, copies, wave_copies, exact, lds_off):
             # The uniform route streams its paged KV non-temporally (aux 2, see
             # dma_aux) and each issuer group waits for its own DMAs with
             # vmcnt(0), so the byte offsets above stay explicit (lds_dma_16b).
@@ -306,12 +357,23 @@ def compile_pa_decode_pingpong(
                 fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(nbytes)))
             )
             for j in range_constexpr(copies):
-                dst = fx.to_llvm_ptr(
-                    lds.pointer(
-                        lds_off + (group_warp * copies + j) * (WAVE * 16), fx.Int32
-                    )
+                wave_idx = (
+                    (group_warp * copies + j)
+                    if exact
+                    else (j * GROUP_WAVES + group_warp)
                 )
-                lds_dma_16b(rs, dst, voffs[j], dma_aux)
+
+                def _emit_dma():
+                    dst = fx.to_llvm_ptr(
+                        lds.pointer(lds_off + wave_idx * (WAVE * 16), fx.Int32)
+                    )
+                    lds_dma_16b(rs, dst, voffs[j], dma_aux)
+
+                if const_expr(exact):
+                    _emit_dma()
+                else:
+                    if wave_idx < wave_copies:
+                        _emit_dma()
 
         page_shift = (block_size // TILE).bit_length() - 1
         k_page_bytes32 = _uni(n_kv * (block_size * K_ROW))
@@ -336,15 +398,41 @@ def compile_pa_decode_pingpong(
             rows_m1 = ((left < TILE).select(left, TILE) - 1) * n_kv
             stage_off = stage * STAGE
 
-            def fire(base, page_bytes, row, voffs, copies, lds_off):
+            def fire(base, page_bytes, row, voffs, copies, wave_copies, exact, lds_off):
                 addr = _uni64(
                     base + zext(phys) * zext(page_bytes) + zext(row_idx * row)
                 )
                 # Rows at or past the context read as zero.
-                dma_fire(addr, _uni(rows_m1 * row + row), voffs, copies, lds_off)
+                dma_fire(
+                    addr,
+                    _uni(rows_m1 * row + row),
+                    voffs,
+                    copies,
+                    wave_copies,
+                    exact,
+                    lds_off,
+                )
 
-            fire(k_base, k_page_bytes32, K_ROW, k_voff, K_COPIES, stage_off)
-            fire(v_base, v_page_bytes32, V_ROW, v_voff, V_COPIES, stage_off + K_STAGE)
+            fire(
+                k_base,
+                k_page_bytes32,
+                K_ROW,
+                k_voff,
+                K_COPIES,
+                K_WAVE_COPIES,
+                K_EXACT,
+                stage_off,
+            )
+            fire(
+                v_base,
+                v_page_bytes32,
+                V_ROW,
+                v_voff,
+                V_COPIES,
+                V_WAVE_COPIES,
+                V_EXACT,
+                stage_off + K_STAGE,
+            )
 
         for s in range_constexpr(stages - 1):
             # Group 0 issues one tile later, in its softmax phase.
@@ -356,24 +444,40 @@ def compile_pa_decode_pingpong(
         # Loop-invariant LDS read offsets within a stage.
         kq = l16 // 4
         qq = l16 % 4
-        # The swizzles see neither the chunk nor bits above 8 chunks of a K row,
-        # so those become instruction immediates over 2 K and NB V bases.
-        swz = (l16 >> 1) & 7
+        # The swizzles see neither the chunk nor bits above 8 chunks (bf16) or
+        # 4 chunks (fp8) of a K row, so those become instruction immediates over
+        # 2 K and NB V bases.
         k_tok = ts * SLOT_TOKENS + l16
-        k_lds = [
-            k_tok * K_ROW + ((par * 4 + g) ^ swz) * 16 for par in range_constexpr(2)
-        ]
-        k_imm = [
-            [c * 16 * K_ROW + (kk // 2) * 128 for kk in range_constexpr(KK)]
-            for c in range_constexpr(CH)
-        ]
+        if const_expr(IS_FP8):
+            swz = (l16 >> 1) & 3
+            k_lds = [
+                k_tok * K_ROW + ((par * 2 + g // 2) ^ swz) * 16 + (g % 2) * 8
+                for par in range_constexpr(2)
+            ]
+            k_imm = [
+                [c * 16 * K_ROW + (kk // 2) * 64 for kk in range_constexpr(KK)]
+                for c in range_constexpr(CH)
+            ]
+        else:
+            swz = (l16 >> 1) & 7
+            k_lds = [
+                k_tok * K_ROW + ((par * 4 + g) ^ swz) * 16 for par in range_constexpr(2)
+            ]
+            k_imm = [
+                [c * 16 * K_ROW + (kk // 2) * 128 for kk in range_constexpr(KK)]
+                for c in range_constexpr(CH)
+            ]
         vswz = ((g * 4 + kq) & 7) << 1
         v_tok = ts * SLOT_TOKENS + g * 4 + kq
         v_lds = [
-            K_STAGE + v_tok * V_ROW + ((nb * 2 + qq // 2) ^ vswz) * 16 + (qq % 2) * 8
+            K_STAGE
+            + V_FP8_STAGE
+            + v_tok * V_BF16_ROW
+            + ((nb * 2 + qq // 2) ^ vswz) * 16
+            + (qq % 2) * 8
             for nb in range_constexpr(NB)
         ]
-        v_imm = [c * 16 * V_ROW for c in range_constexpr(CH)]
+        v_imm = [c * 16 * V_BF16_ROW for c in range_constexpr(CH)]
 
         # Raw-score state [m (M), l (M), O (M * NB)]: m is a row-uniform
         # reference, rescaled only when a score exceeds it by RESCALE_LOG2 in
@@ -384,10 +488,15 @@ def compile_pa_decode_pingpong(
             + [fx.full(4, 0.0, fx.Float32) for _ in range_constexpr(M * NB)]
         )
         limit = [context - valid + queries[m] for m in range_constexpr(M)]
-        rescale_raw = RESCALE_LOG2 / scale_log2
+        if const_expr(IS_FP8):
+            eff_scale_log2 = fx.Float32(scale_log2) * k_descale_f32
+            rescale_raw = fx.Float32(RESCALE_LOG2) / eff_scale_log2
+        else:
+            eff_scale_log2 = fx.Float32(scale_log2)
+            rescale_raw = fx.Float32(RESCALE_LOG2 / scale_log2)
 
         def scaled_ref(m_raw):
-            return (m_raw > neg_inf).select(m_raw * fx.Float32(scale_log2), zero)
+            return (m_raw > neg_inf).select(m_raw * eff_scale_log2, zero)
 
         def rescale(st, lmax):
             out_m = []
@@ -402,7 +511,7 @@ def compile_pa_decode_pingpong(
                 m_new = fx.maxnumf(st[m], rmax)
                 corr = fx.Float32(
                     fx.exp2(
-                        st[m] * fx.Float32(scale_log2) - scaled_ref(m_new),
+                        st[m] * eff_scale_log2 - scaled_ref(m_new),
                         fastmath="fast",
                     )
                 )
@@ -438,6 +547,29 @@ def compile_pa_decode_pingpong(
             s_acc = [[None] * CH for _ in range_constexpr(M)]
 
             def k_chunk(c):
+                if const_expr(IS_FP8):
+                    unit_f32 = fx.Float32(1.0)
+                    ops = []
+                    for kk in range_constexpr(KK):
+                        words = lds.load(k_stage[kk % 2] + k_imm[c][kk], fx.Int32, 2)
+                        i32s = []
+                        for w in range_constexpr(2):
+                            for hi in (False, True):
+                                pr = fx.Vector(
+                                    fx.rocdl.cvt_scalef32_pk_bf16_fp8(
+                                        T.vec(2, T.bf16),
+                                        words[w].ir_value(),
+                                        unit_f32.ir_value(),
+                                        hi,
+                                    )
+                                )
+                                i32s.append(pr.bitcast(fx.Int32)[0])
+                        ops.append(
+                            fx.Vector.from_elements(i32s, dtype=fx.Int32).bitcast(
+                                fx.BFloat16
+                            )
+                        )
+                    return ops
                 return [
                     lds.load(k_stage[kk % 2] + k_imm[c][kk], fx.Int64, 2).bitcast(
                         fx.BFloat16
@@ -483,9 +615,9 @@ def compile_pa_decode_pingpong(
                     mx = fx.maxnumf(mx, v)
                 scores.append(vals)
                 lmax.append(mx)
-            over = lmax[0] > state[0] + fx.Float32(rescale_raw)
+            over = lmax[0] > state[0] + rescale_raw
             for m in range_constexpr(1, M):
-                over = over | (lmax[m] > state[m] + fx.Float32(rescale_raw))
+                over = over | (lmax[m] > state[m] + rescale_raw)
             st = list(state)
             if any_lane(over):
                 st = rescale(st, lmax)
@@ -500,7 +632,7 @@ def compile_pa_decode_pingpong(
                 for v in scores[m]:
                     e = fx.Float32(
                         fx.exp2(
-                            fx.fma(v, fx.Float32(scale_log2), neg_ref), fastmath="fast"
+                            fx.fma(v, eff_scale_log2, neg_ref), fastmath="fast"
                         )
                     )
                     p.append(e)
@@ -559,6 +691,46 @@ def compile_pa_decode_pingpong(
                 o_acc[m][nb] for m in range_constexpr(M) for nb in range_constexpr(NB)
             ]
 
+        V_CVT_CHUNKS = (TILE * V_CPR) // (NWAVES * WAVE)
+        if const_expr(IS_FP8):
+            assert V_CVT_CHUNKS * NWAVES * WAVE == TILE * V_CPR
+
+        def convert_v(stage):
+            stage_off = stage * STAGE
+            v_fp8_base = stage_off + K_STAGE
+            v_bf16_base = stage_off + K_STAGE + V_FP8_STAGE
+            unit_f32 = fx.Float32(1.0)
+            for ci in range_constexpr(V_CVT_CHUNKS):
+                chunk_idx = ci * (NWAVES * WAVE) + tid
+                tok = chunk_idx // V_CPR
+                vc = chunk_idx % V_CPR
+                src_off = v_fp8_base + tok * V_ROW + (vc ^ (tok & 7)) * 16
+                raw = lds.load(src_off, fx.Int32, 4)
+                dst_off = (
+                    v_bf16_base
+                    + tok * V_BF16_ROW
+                    + ((vc * 2) ^ ((tok & 7) << 1)) * 16
+                )
+                for half in range_constexpr(2):
+                    i32s = []
+                    for w in range_constexpr(2):
+                        word = raw[half * 2 + w]
+                        for hi in (False, True):
+                            pr = fx.Vector(
+                                fx.rocdl.cvt_scalef32_pk_bf16_fp8(
+                                    T.vec(2, T.bf16),
+                                    word.ir_value(),
+                                    unit_f32.ir_value(),
+                                    hi,
+                                )
+                            )
+                            i32s.append(pr.bitcast(fx.Int32)[0])
+                    lds.store(
+                        dst_off + half * 16,
+                        fx.Int32,
+                        fx.Vector.from_elements(i32s, dtype=fx.Int32),
+                    )
+
         def step(it, state, masked):
             rel = it - t_begin
             stage = rel % stages
@@ -570,6 +742,9 @@ def compile_pa_decode_pingpong(
             # Tile it + ISSUERS has tile it's issuers.
             if (issuer == rel % ISSUERS) & (nxt < t_end):
                 issue(nxt, nxt_stage)
+            if const_expr(IS_FP8):
+                convert_v(stage)
+                gpu.barrier()
             s_flat = qk(stage)
             st, p_flat = soft(it, s_flat, state, masked)
             return pv(stage, p_flat, st)
@@ -656,7 +831,7 @@ def compile_pa_decode_pingpong(
         fx.rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
 
-        m_fin = [final[m] * fx.Float32(scale_log2) for m in range_constexpr(M)]
+        m_fin = [final[m] * eff_scale_log2 for m in range_constexpr(M)]
         l_fin = []
         for m in range_constexpr(M):
             lr = final[M + m]
@@ -763,6 +938,8 @@ def compile_pa_decode_pingpong(
                 if const_expr(window or DIRECT):
                     # Row of query q, head h in out [tokens, KV heads * GQA, DV].
                     row = (queries[m] * n_kv + kv_h) * GQA + l16
+                if const_expr(IS_FP8):
+                    v_scale = fx.full(4, v_descale_f32, fx.Float32)
                 for nb in range_constexpr(NB):
                     o = o_fin[m][nb] * wb[0]
                     for j in range_constexpr(1, S):
@@ -772,6 +949,8 @@ def compile_pa_decode_pingpong(
                             4,
                         )
                         o = o + o1 * wb[j]
+                    if const_expr(IS_FP8):
+                        o = o * v_scale
                     buf_copy_store(
                         pout_t,
                         row * (DV // 4) + nb * 4 + g,
@@ -800,22 +979,23 @@ def compile_pa_decode_pingpong(
         # The next task's ring fill reuses the merge scratch.
         gpu.barrier()
 
-    @flyc.kernel(name=kernel_name, known_block_size=(NWAVES * WAVE, 1, 1))
-    def pa_decode_pingpong_kernel(
-        pmax_ptr: fx.Pointer,
-        psum_ptr: fx.Pointer,
-        pout_ptr: fx.Pointer,
-        query_ptr: fx.Pointer,
-        key_cache_ptr: fx.Pointer,
-        value_cache_ptr: fx.Pointer,
-        block_tables_ptr: fx.Pointer,
-        max_blocks_per_seq: fx.Int32,
-        stride_q_row: fx.Int32,
-        stride_q_head: fx.Int32,
-        work_info_ptr: fx.Pointer,
-        work_capacity: fx.Int32,
-        query_map_ptr: fx.Pointer,
-        out_ptr: fx.Pointer,
+    def _run_planned(
+        pmax_ptr,
+        psum_ptr,
+        pout_ptr,
+        query_ptr,
+        key_cache_ptr,
+        value_cache_ptr,
+        block_tables_ptr,
+        max_blocks_per_seq,
+        stride_q_row,
+        stride_q_head,
+        work_info_ptr,
+        work_capacity,
+        query_map_ptr,
+        out_ptr,
+        k_descale_ptr,
+        v_descale_ptr,
     ):
         work = fx.recast_iter(fx.Int32, work_info_ptr)
 
@@ -876,6 +1056,8 @@ def compile_pa_decode_pingpong(
                         out_ptr,
                         pout_ptr,
                         fx.Int32(0),
+                        k_descale_ptr,
+                        v_descale_ptr,
                     )
             if fuse:
                 # Zero weight and zero output: the reducer scales output by weight.
@@ -929,68 +1111,25 @@ def compile_pa_decode_pingpong(
                     out_ptr,
                     pout_ptr,
                     fx.Int32(0),
+                    k_descale_ptr,
+                    v_descale_ptr,
                 )
 
-    def _grid_x(work_capacity):
-        # Outside the JIT rewriter, which would make the branch dynamic.
-        return (work_capacity + 1) // 2 if PAIR else work_capacity
-
-    @flyc.jit
-    def pa_decode_pingpong_launch(
-        pmax: fx.Pointer,
-        psum: fx.Pointer,
-        pout: fx.Pointer,
-        query: fx.Pointer,
-        key_cache: fx.Pointer,
-        value_cache: fx.Pointer,
-        block_tables: fx.Pointer,
-        out: fx.Pointer,
-        max_blocks_per_seq: fx.Int32,
-        num_kv_heads: fx.Int32,
-        stride_q_row: fx.Int32,
-        stride_q_head: fx.Int32,
-        work_info: fx.Pointer,
-        work_capacity: fx.Int32,
-        query_map: fx.Pointer,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        pa_decode_pingpong_kernel(
-            pmax,
-            psum,
-            pout,
-            query,
-            key_cache,
-            value_cache,
-            block_tables,
-            max_blocks_per_seq,
-            stride_q_row,
-            stride_q_head,
-            work_info,
-            work_capacity,
-            query_map,
-            out,
-            # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
-            value_attrs=no_packed_fp32_attrs(),
-        ).launch(
-            grid=(_grid_x(work_capacity), num_kv_heads, 1),
-            block=(NWAVES * WAVE, 1, 1),
-            stream=stream,
-        )
-
-    @flyc.kernel(name=kernel_name, known_block_size=(NWAVES * WAVE, 1, 1))
-    def pa_decode_pingpong_window_kernel(
-        out_ptr: fx.Pointer,
-        query_ptr: fx.Pointer,
-        key_cache_ptr: fx.Pointer,
-        value_cache_ptr: fx.Pointer,
-        block_tables_ptr: fx.Pointer,
-        max_blocks_per_seq: fx.Int32,
-        stride_q_row: fx.Int32,
-        stride_q_head: fx.Int32,
-        contexts_ptr: fx.Pointer,
-        sinks_ptr: fx.Pointer,
-        query_map_ptr: fx.Pointer,
-        num_kv_heads: fx.Int32,
+    def _run_window(
+        out_ptr,
+        query_ptr,
+        key_cache_ptr,
+        value_cache_ptr,
+        block_tables_ptr,
+        max_blocks_per_seq,
+        stride_q_row,
+        stride_q_head,
+        contexts_ptr,
+        sinks_ptr,
+        query_map_ptr,
+        num_kv_heads,
+        k_descale_ptr,
+        v_descale_ptr,
     ):
         seq = fx.Int32(fx.block_idx.x)
         context = _uni(
@@ -1030,45 +1169,325 @@ def compile_pa_decode_pingpong(
             out_ptr,
             sinks_ptr,
             num_kv_heads,
+            k_descale_ptr,
+            v_descale_ptr,
         )
 
-    @flyc.jit
-    def pa_decode_pingpong_window_launch(
-        out: fx.Pointer,
-        query: fx.Pointer,
-        key_cache: fx.Pointer,
-        value_cache: fx.Pointer,
-        block_tables: fx.Pointer,
-        max_blocks_per_seq: fx.Int32,
-        stride_q_row: fx.Int32,
-        stride_q_head: fx.Int32,
-        contexts: fx.Pointer,
-        sinks: fx.Pointer,
-        query_map: fx.Pointer,
-        num_seqs: fx.Int32,
-        num_kv_heads: fx.Int32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
-    ):
-        pa_decode_pingpong_window_kernel(
-            out,
-            query,
-            key_cache,
-            value_cache,
-            block_tables,
-            max_blocks_per_seq,
-            stride_q_row,
-            stride_q_head,
-            contexts,
-            sinks,
-            query_map,
-            num_kv_heads,
-            # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
-            value_attrs=no_packed_fp32_attrs(),
-        ).launch(
-            grid=(num_seqs, num_kv_heads, 1),
-            block=(NWAVES * WAVE, 1, 1),
-            stream=stream,
-        )
+    def _grid_x(work_capacity):
+        # Outside the JIT rewriter, which would make the branch dynamic.
+        return (work_capacity + 1) // 2 if PAIR else work_capacity
+
+    if IS_FP8:
+
+        @flyc.kernel(name=kernel_name, known_block_size=(NWAVES * WAVE, 1, 1))
+        def pa_decode_pingpong_kernel(
+            pmax_ptr: fx.Pointer,
+            psum_ptr: fx.Pointer,
+            pout_ptr: fx.Pointer,
+            query_ptr: fx.Pointer,
+            key_cache_ptr: fx.Pointer,
+            value_cache_ptr: fx.Pointer,
+            block_tables_ptr: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            work_info_ptr: fx.Pointer,
+            work_capacity: fx.Int32,
+            query_map_ptr: fx.Pointer,
+            out_ptr: fx.Pointer,
+            k_descale_ptr: fx.Pointer,
+            v_descale_ptr: fx.Pointer,
+        ):
+            _run_planned(
+                pmax_ptr,
+                psum_ptr,
+                pout_ptr,
+                query_ptr,
+                key_cache_ptr,
+                value_cache_ptr,
+                block_tables_ptr,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                work_info_ptr,
+                work_capacity,
+                query_map_ptr,
+                out_ptr,
+                k_descale_ptr,
+                v_descale_ptr,
+            )
+
+        @flyc.jit
+        def pa_decode_pingpong_launch(
+            pmax: fx.Pointer,
+            psum: fx.Pointer,
+            pout: fx.Pointer,
+            query: fx.Pointer,
+            key_cache: fx.Pointer,
+            value_cache: fx.Pointer,
+            block_tables: fx.Pointer,
+            out: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            num_kv_heads: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            work_info: fx.Pointer,
+            work_capacity: fx.Int32,
+            query_map: fx.Pointer,
+            k_descale: fx.Pointer,
+            v_descale: fx.Pointer,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            pa_decode_pingpong_kernel(
+                pmax,
+                psum,
+                pout,
+                query,
+                key_cache,
+                value_cache,
+                block_tables,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                work_info,
+                work_capacity,
+                query_map,
+                out,
+                k_descale,
+                v_descale,
+                # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
+                value_attrs=no_packed_fp32_attrs(),
+            ).launch(
+                grid=(_grid_x(work_capacity), num_kv_heads, 1),
+                block=(NWAVES * WAVE, 1, 1),
+                stream=stream,
+            )
+
+        @flyc.kernel(name=kernel_name, known_block_size=(NWAVES * WAVE, 1, 1))
+        def pa_decode_pingpong_window_kernel(
+            out_ptr: fx.Pointer,
+            query_ptr: fx.Pointer,
+            key_cache_ptr: fx.Pointer,
+            value_cache_ptr: fx.Pointer,
+            block_tables_ptr: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            contexts_ptr: fx.Pointer,
+            sinks_ptr: fx.Pointer,
+            query_map_ptr: fx.Pointer,
+            num_kv_heads: fx.Int32,
+            k_descale_ptr: fx.Pointer,
+            v_descale_ptr: fx.Pointer,
+        ):
+            _run_window(
+                out_ptr,
+                query_ptr,
+                key_cache_ptr,
+                value_cache_ptr,
+                block_tables_ptr,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                contexts_ptr,
+                sinks_ptr,
+                query_map_ptr,
+                num_kv_heads,
+                k_descale_ptr,
+                v_descale_ptr,
+            )
+
+        @flyc.jit
+        def pa_decode_pingpong_window_launch(
+            out: fx.Pointer,
+            query: fx.Pointer,
+            key_cache: fx.Pointer,
+            value_cache: fx.Pointer,
+            block_tables: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            contexts: fx.Pointer,
+            sinks: fx.Pointer,
+            query_map: fx.Pointer,
+            num_seqs: fx.Int32,
+            num_kv_heads: fx.Int32,
+            k_descale: fx.Pointer,
+            v_descale: fx.Pointer,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            pa_decode_pingpong_window_kernel(
+                out,
+                query,
+                key_cache,
+                value_cache,
+                block_tables,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                contexts,
+                sinks,
+                query_map,
+                num_kv_heads,
+                k_descale,
+                v_descale,
+                # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
+                value_attrs=no_packed_fp32_attrs(),
+            ).launch(
+                grid=(num_seqs, num_kv_heads, 1),
+                block=(NWAVES * WAVE, 1, 1),
+                stream=stream,
+            )
+
+    else:
+
+        @flyc.kernel(name=kernel_name, known_block_size=(NWAVES * WAVE, 1, 1))
+        def pa_decode_pingpong_kernel(
+            pmax_ptr: fx.Pointer,
+            psum_ptr: fx.Pointer,
+            pout_ptr: fx.Pointer,
+            query_ptr: fx.Pointer,
+            key_cache_ptr: fx.Pointer,
+            value_cache_ptr: fx.Pointer,
+            block_tables_ptr: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            work_info_ptr: fx.Pointer,
+            work_capacity: fx.Int32,
+            query_map_ptr: fx.Pointer,
+            out_ptr: fx.Pointer,
+        ):
+            _run_planned(
+                pmax_ptr,
+                psum_ptr,
+                pout_ptr,
+                query_ptr,
+                key_cache_ptr,
+                value_cache_ptr,
+                block_tables_ptr,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                work_info_ptr,
+                work_capacity,
+                query_map_ptr,
+                out_ptr,
+                out_ptr,
+                out_ptr,
+            )
+
+        @flyc.jit
+        def pa_decode_pingpong_launch(
+            pmax: fx.Pointer,
+            psum: fx.Pointer,
+            pout: fx.Pointer,
+            query: fx.Pointer,
+            key_cache: fx.Pointer,
+            value_cache: fx.Pointer,
+            block_tables: fx.Pointer,
+            out: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            num_kv_heads: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            work_info: fx.Pointer,
+            work_capacity: fx.Int32,
+            query_map: fx.Pointer,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            pa_decode_pingpong_kernel(
+                pmax,
+                psum,
+                pout,
+                query,
+                key_cache,
+                value_cache,
+                block_tables,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                work_info,
+                work_capacity,
+                query_map,
+                out,
+                # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
+                value_attrs=no_packed_fp32_attrs(),
+            ).launch(
+                grid=(_grid_x(work_capacity), num_kv_heads, 1),
+                block=(NWAVES * WAVE, 1, 1),
+                stream=stream,
+            )
+
+        @flyc.kernel(name=kernel_name, known_block_size=(NWAVES * WAVE, 1, 1))
+        def pa_decode_pingpong_window_kernel(
+            out_ptr: fx.Pointer,
+            query_ptr: fx.Pointer,
+            key_cache_ptr: fx.Pointer,
+            value_cache_ptr: fx.Pointer,
+            block_tables_ptr: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            contexts_ptr: fx.Pointer,
+            sinks_ptr: fx.Pointer,
+            query_map_ptr: fx.Pointer,
+            num_kv_heads: fx.Int32,
+        ):
+            _run_window(
+                out_ptr,
+                query_ptr,
+                key_cache_ptr,
+                value_cache_ptr,
+                block_tables_ptr,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                contexts_ptr,
+                sinks_ptr,
+                query_map_ptr,
+                num_kv_heads,
+                out_ptr,
+                out_ptr,
+            )
+
+        @flyc.jit
+        def pa_decode_pingpong_window_launch(
+            out: fx.Pointer,
+            query: fx.Pointer,
+            key_cache: fx.Pointer,
+            value_cache: fx.Pointer,
+            block_tables: fx.Pointer,
+            max_blocks_per_seq: fx.Int32,
+            stride_q_row: fx.Int32,
+            stride_q_head: fx.Int32,
+            contexts: fx.Pointer,
+            sinks: fx.Pointer,
+            query_map: fx.Pointer,
+            num_seqs: fx.Int32,
+            num_kv_heads: fx.Int32,
+            stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        ):
+            pa_decode_pingpong_window_kernel(
+                out,
+                query,
+                key_cache,
+                value_cache,
+                block_tables,
+                max_blocks_per_seq,
+                stride_q_row,
+                stride_q_head,
+                contexts,
+                sinks,
+                query_map,
+                num_kv_heads,
+                # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs.
+                value_attrs=no_packed_fp32_attrs(),
+            ).launch(
+                grid=(num_seqs, num_kv_heads, 1),
+                block=(NWAVES * WAVE, 1, 1),
+                stream=stream,
+            )
 
     launch = pa_decode_pingpong_window_launch if window else pa_decode_pingpong_launch
     launch.compile_hints["fastmath"] = "contract"
