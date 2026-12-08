@@ -50,7 +50,7 @@ from .kernels.pa_decode_reduce import (
     REGISTER_PARTITIONS,
     SPLIT_GROUPS,
     SPLIT_PARTITIONS,
-    compile_pa_decode_ps_reduce,
+    pa_decode_ps_reduce_launcher,
 )
 from .kernels.tensor_shim import (
     _run_compiled,
@@ -226,8 +226,12 @@ def launch_pa_decode_ps_reduce(
     max_partitions: int,
     stream: torch.cuda.Stream,
     reduce_info: torch.Tensor,
+    query_map: torch.Tensor | None = None,
 ) -> None:
-    """Reduce packed partials; every sequence has at most ``max_partitions``."""
+    """Reduce packed partials; every sequence has at most ``max_partitions``.
+
+    ``query_map`` (int32 [batch, 4]) places each sequence's query rows.
+    """
     props = torch.cuda.get_device_properties(output.device)
     if max_partitions > props.multi_processor_count:
         raise ImportError(
@@ -307,7 +311,7 @@ def launch_pa_decode_ps_reduce(
         ):
             num_xcds = get_num_xcds()
     num_xcds = num_xcds if num_xcds > 1 else 0
-    compiled = compile_pa_decode_ps_reduce(
+    launch = pa_decode_ps_reduce_launcher.lazy(
         architecture=arch,
         max_context_partition_num=partitions,
         head_size=head_size,
@@ -318,9 +322,10 @@ def launch_pa_decode_ps_reduce(
         ),
         use_sinks=sink_token is not None,
         query_group_size=query_group_size,
-        pairs=pairs,
+        pairs=bool(pairs),
         parallel_groups=groups,
         num_xcds=num_xcds,
+        query_map=query_map is not None,
     )
     sink_ptr = (
         flyc.from_c_void_p(torch_to_fx_dtype(output.dtype), 0)
@@ -328,7 +333,7 @@ def launch_pa_decode_ps_reduce(
         else ptr_arg(sink_token, torch_to_fx_dtype(sink_token.dtype))
     )
     _run_compiled(
-        compiled["launch"],
+        launch,
         ptr_arg(output, torch_to_fx_dtype(output.dtype)),
         ptr_arg(exp_sums, fx.Float32),
         ptr_arg(max_logits, fx.Float32),
@@ -349,6 +354,7 @@ def launch_pa_decode_ps_reduce(
         ptr_arg(reduce_info, fx.Int32),
         -(-(1 << 30) // rows),
         -(-(1 << 30) // (rows * kv_heads)),
+        *(() if query_map is None else (ptr_arg(query_map, fx.Int32),)),
         stream,
     )
 
