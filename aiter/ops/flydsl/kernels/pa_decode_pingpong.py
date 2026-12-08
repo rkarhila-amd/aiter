@@ -73,6 +73,7 @@ def compile_pa_decode_pingpong(
     direct_output=False,
     pair_ctas=False,
     kv_dtype="bf16",
+    fp8_experiment="",
 ):
     """The tile kernel's launch for one geometry.
 
@@ -98,6 +99,13 @@ def compile_pa_decode_pingpong(
     """
     assert kv_dtype in ("bf16", "fp8"), f"unsupported kv_dtype: {kv_dtype}"
     IS_FP8 = kv_dtype == "fp8"
+    assert IS_FP8 or not fp8_experiment, "fp8_experiment requires kv_dtype='fp8'"
+    exp_flags = {f.strip() for f in fp8_experiment.split(",") if f.strip()}
+    unknown_exp = exp_flags - {"skip_v_convert", "skip_k_convert", "skip_v_dma"}
+    assert not unknown_exp, f"unknown fp8_experiment: {sorted(unknown_exp)}"
+    skip_v_convert = "skip_v_convert" in exp_flags
+    skip_k_convert = "skip_k_convert" in exp_flags
+    skip_v_dma = "skip_v_dma" in exp_flags
     assert block_size % TILE == 0 and block_size & (block_size - 1) == 0
     # Windows and varlen query blocks reuse KV across CTAs, so keep it cacheable.
     dma_aux = 0 if window or varlen else 2
@@ -186,6 +194,8 @@ def compile_pa_decode_pingpong(
     SPLIT = max(seq_query_length // query_length, 1) if window and not varlen else 1
     if SPLIT > 1:
         kernel_name += f"_qs{SPLIT}"
+    if IS_FP8 and fp8_experiment:
+        kernel_name += f"_x{fp8_experiment.replace(',', '-')}"
     SINK_T = {"f32": fx.Float32, "bf16": fx.BFloat16, "f16": fx.Float16, None: None}[
         sink_dtype
     ]
@@ -423,16 +433,17 @@ def compile_pa_decode_pingpong(
                 K_EXACT,
                 stage_off,
             )
-            fire(
-                v_base,
-                v_page_bytes32,
-                V_ROW,
-                v_voff,
-                V_COPIES,
-                V_WAVE_COPIES,
-                V_EXACT,
-                stage_off + K_STAGE,
-            )
+            if const_expr(not skip_v_dma):
+                fire(
+                    v_base,
+                    v_page_bytes32,
+                    V_ROW,
+                    v_voff,
+                    V_COPIES,
+                    V_WAVE_COPIES,
+                    V_EXACT,
+                    stage_off + K_STAGE,
+                )
 
         for s in range_constexpr(stages - 1):
             # Group 0 issues one tile later, in its softmax phase.
@@ -547,7 +558,7 @@ def compile_pa_decode_pingpong(
             s_acc = [[None] * CH for _ in range_constexpr(M)]
 
             def k_chunk(c):
-                if const_expr(IS_FP8):
+                if const_expr(IS_FP8 and not skip_k_convert):
                     unit_f32 = fx.Float32(1.0)
                     ops = []
                     for kk in range_constexpr(KK):
@@ -742,7 +753,7 @@ def compile_pa_decode_pingpong(
             # Tile it + ISSUERS has tile it's issuers.
             if (issuer == rel % ISSUERS) & (nxt < t_end):
                 issue(nxt, nxt_stage)
-            if const_expr(IS_FP8):
+            if const_expr(IS_FP8 and not skip_v_convert):
                 convert_v(stage)
                 gpu.barrier()
             s_flat = qk(stage)

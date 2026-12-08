@@ -37,6 +37,10 @@ device's CU count. Performance was measured on MI355X only; MI350X is the same
 chip at a lower power cap and clock, and ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
 or ``AITER_UNIFIED_ATTN_FLYDSL=0`` opts out if it regresses there.
 
+``AITER_FLYDSL_FP8_EXPERIMENT`` is a measurement-only knob (comma-separated
+``skip_v_convert``, ``skip_k_convert``, ``skip_v_dma``) for FP8 ping-pong
+kernel cost experiments; outputs are invalid when set, never use in production.
+
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
 
@@ -158,6 +162,11 @@ def _varlen_enabled() -> bool:
 
 def _varlen_optimized_enabled() -> bool:
     return os.environ.get("AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "1") != "0"
+
+
+def _fp8_experiment() -> str:
+    # Measurement-only knob for FP8 ping-pong kernel ablation (never production).
+    return os.environ.get("AITER_FLYDSL_FP8_EXPERIMENT", "").strip()
 
 
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
@@ -763,6 +772,10 @@ def _unified_attention_varlen(
         is_fp8 = k.dtype == torch.float8_e4m3fn
         kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
         extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
+        if is_fp8:
+            fp8_exp = _fp8_experiment()
+            if fp8_exp:
+                extra_compile["fp8_experiment"] = fp8_exp
         extra_args = (
             (
                 ptr_arg(
@@ -914,6 +927,10 @@ def _unified_attention_uniform(
         is_fp8 = k.dtype == torch.float8_e4m3fn
         kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
         extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
+        if is_fp8:
+            fp8_exp = _fp8_experiment()
+            if fp8_exp:
+                extra_compile["fp8_experiment"] = fp8_exp
         extra_args = (
             (
                 ptr_arg(
@@ -1082,6 +1099,10 @@ def _unified_attention_window(
         is_fp8 = k.dtype == torch.float8_e4m3fn
         kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
         extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
+        if is_fp8:
+            fp8_exp = _fp8_experiment()
+            if fp8_exp:
+                extra_compile["fp8_experiment"] = fp8_exp
         extra_args = (
             (
                 ptr_arg(
