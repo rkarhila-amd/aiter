@@ -41,6 +41,10 @@ or ``AITER_UNIFIED_ATTN_FLYDSL=0`` opts out if it regresses there.
 ``skip_v_convert``, ``skip_k_convert``, ``skip_v_dma``) for FP8 ping-pong
 kernel cost experiments; outputs are invalid when set, never use in production.
 
+``AITER_FLYDSL_FP8_STAGES`` is a measurement-only knob (2, 3, or 4; default 0 =
+unchanged) overriding the FP8 ping-pong pipeline depth on uniform and window
+routes.
+
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
 
@@ -167,6 +171,12 @@ def _varlen_optimized_enabled() -> bool:
 def _fp8_experiment() -> str:
     # Measurement-only knob for FP8 ping-pong kernel ablation (never production).
     return os.environ.get("AITER_FLYDSL_FP8_EXPERIMENT", "").strip()
+
+
+def _fp8_stages() -> int:
+    # Measurement-only knob for FP8 ping-pong pipeline depth (0 = unchanged).
+    val = os.environ.get("AITER_FLYDSL_FP8_STAGES", "").strip()
+    return int(val) if val else 0
 
 
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
@@ -776,6 +786,9 @@ def _unified_attention_varlen(
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
+            fp8_st = _fp8_stages()
+            if fp8_st > 0:
+                extra_compile["fp8_stages"] = fp8_st
         extra_args = (
             (
                 ptr_arg(
@@ -931,6 +944,9 @@ def _unified_attention_uniform(
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
+            fp8_st = _fp8_stages()
+            if fp8_st > 0:
+                extra_compile["fp8_stages"] = fp8_st
         extra_args = (
             (
                 ptr_arg(
@@ -1103,6 +1119,9 @@ def _unified_attention_window(
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
+            fp8_st = _fp8_stages()
+            if fp8_st > 0:
+                extra_compile["fp8_stages"] = fp8_st
         extra_args = (
             (
                 ptr_arg(

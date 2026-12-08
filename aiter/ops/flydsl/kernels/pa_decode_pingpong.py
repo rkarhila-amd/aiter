@@ -74,6 +74,7 @@ def compile_pa_decode_pingpong(
     pair_ctas=False,
     kv_dtype="bf16",
     fp8_experiment="",
+    fp8_stages=0,
 ):
     """The tile kernel's launch for one geometry.
 
@@ -100,6 +101,10 @@ def compile_pa_decode_pingpong(
     assert kv_dtype in ("bf16", "fp8"), f"unsupported kv_dtype: {kv_dtype}"
     IS_FP8 = kv_dtype == "fp8"
     assert IS_FP8 or not fp8_experiment, "fp8_experiment requires kv_dtype='fp8'"
+    assert IS_FP8 or fp8_stages == 0, "fp8_stages requires kv_dtype='fp8'"
+    assert fp8_stages in (0, 2, 3, 4), (
+        f"fp8_stages must be 0, 2, 3, or 4, got {fp8_stages}"
+    )
     exp_flags = {f.strip() for f in fp8_experiment.split(",") if f.strip()}
     unknown_exp = exp_flags - {"skip_v_convert", "skip_k_convert", "skip_v_dma"}
     assert not unknown_exp, f"unknown fp8_experiment: {sorted(unknown_exp)}"
@@ -124,7 +129,11 @@ def compile_pa_decode_pingpong(
     assert not (IS_FP8 and stagger), "fp8 KV is not supported with staggered prefill"
     # Four 40 KiB D192/V128 stages fill gfx950's 160 KiB LDS; a window's few
     # tiles gain nothing from a deeper ring, which the stagger still needs.
-    stages = 4 if stagger else 2 if window else 3
+    stages = (
+        fp8_stages
+        if (IS_FP8 and fp8_stages > 0)
+        else (4 if stagger else 2 if window else 3)
+    )
     D = head_dim
     DV = value_dim
     GQA = query_group_size
@@ -149,7 +158,14 @@ def compile_pa_decode_pingpong(
     ISSUERS = 2 if stagger else stages - 1
     LEAD = stages - 1
     GROUP_WAVES = NWAVES // ISSUERS
-    assert GROUP_WAVES * ISSUERS == NWAVES, "issuer groups must split the waves"
+    assert GROUP_WAVES * ISSUERS == NWAVES, (
+        f"issuer groups ({ISSUERS}) must split NWAVES ({NWAVES}) evenly"
+        + (
+            f" (invalid fp8_stages={fp8_stages} for m{M}r{R}c{CH})"
+            if IS_FP8 and fp8_stages > 0
+            else ""
+        )
+    )
     K_WAVE_COPIES = TILE * K_CPR // WAVE
     V_WAVE_COPIES = TILE * V_CPR // WAVE
     assert K_WAVE_COPIES * WAVE == TILE * K_CPR
@@ -166,6 +182,10 @@ def compile_pa_decode_pingpong(
     MERGE_O = M * 16 * DV * 4
     MERGE_RB = MERGE_O + 2 * M * 16 * 4
     total_bytes = max(stages * STAGE, (S - 1) * R * MERGE_RB)
+    assert total_bytes <= 160 * 1024, (
+        f"total LDS {total_bytes} bytes exceeds 160 KiB "
+        f"(stages={stages}, stage_bytes={STAGE}, merge_bytes={(S - 1) * R * MERGE_RB})"
+    )
     scale_log2 = float(softmax_scale) * LOG2E
 
     @fx.struct
@@ -196,6 +216,8 @@ def compile_pa_decode_pingpong(
         kernel_name += f"_qs{SPLIT}"
     if IS_FP8 and fp8_experiment:
         kernel_name += f"_x{fp8_experiment.replace(',', '-')}"
+    if IS_FP8 and fp8_stages > 0:
+        kernel_name += f"_st{fp8_stages}"
     SINK_T = {"f32": fx.Float32, "bf16": fx.BFloat16, "f16": fx.Float16, None: None}[
         sink_dtype
     ]
