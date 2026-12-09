@@ -21,6 +21,7 @@ from functools import cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
@@ -625,6 +626,14 @@ def compile_pa_decode_pingpong(
             + [zero] * M
             + [fx.full(4, 0.0, fx.Float32) for _ in range_constexpr(M * NB)]
         )
+        if const_expr(PV_MX):
+            # Carry the 8-dword MXFP8 P and V^T operand tuples across tiles so
+            # their zero upper dwords are materialized once before the loop.
+            init = (
+                init
+                + [_pin(fx.full(8, 0, fx.Int32)) for _ in range_constexpr(M)]
+                + [_pin(fx.full(8, 0, fx.Int32)) for _ in range_constexpr(2)]
+            )
         limit = [context - valid + queries[m] for m in range_constexpr(M)]
         if const_expr(IS_FP8 and qk_fp8):
             eff_scale_log2 = [
@@ -651,16 +660,19 @@ def compile_pa_decode_pingpong(
         def scaled_ref(m_raw, m=0):
             return (m_raw > neg_inf).select(m_raw * eff_scale(m), zero)
 
-        def rescale(st, lmax):
+        def rescale(st, lmax, rowmax=None):
             out_m = []
             out_l = []
             out_o = []
             for m in range_constexpr(M):
-                rmax = lmax[m]
-                for sh in (16, 32):
-                    rmax = fx.maxnumf(
-                        rmax, fx.Float32(fx.gpu.shuffle_xor(rmax, sh, WAVE))
-                    )
+                if const_expr(rowmax is not None):
+                    rmax = rowmax[m]
+                else:
+                    rmax = lmax[m]
+                    for sh in (16, 32):
+                        rmax = fx.maxnumf(
+                            rmax, fx.Float32(fx.gpu.shuffle_xor(rmax, sh, WAVE))
+                        )
                 m_new = fx.maxnumf(st[m], rmax)
                 corr = fx.Float32(
                     fx.exp2(
@@ -795,7 +807,7 @@ def compile_pa_decode_pingpong(
                 s_acc[m][c] for m in range_constexpr(M) for c in range_constexpr(CH)
             ]
 
-        def soft(it, s_flat, state, masked):
+        def soft(it, s_flat, state, masked, p_buf=None):
             """Online softmax of one tile's scores: (state with O rescaled, P)."""
             lane_tok = it * TILE + ts * SLOT_TOKENS + g * 4
             scores = []
@@ -817,12 +829,21 @@ def compile_pa_decode_pingpong(
                     mx = fx.maxnumf(mx, v)
                 scores.append(vals)
                 lmax.append(mx)
+            if const_expr(PV_MX):
+                rowmax_raw = []
+                for m in range_constexpr(M):
+                    rm = lmax[m]
+                    for sh in (16, 32):
+                        rm = fx.maxnumf(
+                            rm, fx.Float32(fx.gpu.shuffle_xor(rm, sh, WAVE))
+                        )
+                    rowmax_raw.append(rm)
             over = lmax[0] > state[0] + resc_raw(0)
             for m in range_constexpr(1, M):
                 over = over | (lmax[m] > state[m] + resc_raw(m))
             st = list(state)
             if any_lane(over):
-                st = rescale(st, lmax)
+                st = rescale(st, lmax, rowmax_raw if const_expr(PV_MX) else None)
 
             # One B operand per chunk pair (8 tokens a lane), or the chunk.
             width = 4 if CH == 1 else 8
@@ -831,64 +852,67 @@ def compile_pa_decode_pingpong(
             for m in range_constexpr(M):
                 neg_ref = neg_refs[m]
                 sc_m = eff_scale(m)
-                p = []
-                for v in scores[m]:
-                    e = fx.Float32(
-                        fx.exp2(fx.fma(v, sc_m, neg_ref), fastmath="fast")
-                    )
-                    p.append(e)
-                    st[M + m] = st[M + m] + e
-                    if const_expr(not PV_MX and len(p) % width == 0):
-                        p_ops.append(
-                            fx.Vector.from_elements(
-                                p[len(p) - width :], dtype=fx.Float32
-                            ).to(fx.BFloat16)
-                        )
                 if const_expr(PV_MX):
                     # Quantize P per (row l16, wave's 16*CH tokens) to MXFP8
-                    # with a power-of-two e8m0 scale s = exp_biased(rowmax) - 7
-                    # clamped to [1, 254], so rowmax / 2^(s - 127) < 256 <= 448.
-                    rowmax = p[0]
-                    for val in p[1:]:
-                        rowmax = fx.maxnumf(rowmax, val)
-                    for sh in (16, 32):
-                        rowmax = fx.maxnumf(
-                            rowmax, fx.Float32(fx.gpu.shuffle_xor(rowmax, sh, WAVE))
-                        )
-                    exp_biased = (
-                        rowmax.bitcast(fx.Int32) >> fx.Int32(23)
-                    ) & fx.Int32(0xFF)
-                    s = exp_biased - fx.Int32(7)
+                    # from the raw score max before exp2, folding 2^(127 - s)
+                    # into the exp2 offset.
+                    rm = rowmax_raw[m]
+                    row_valid = rm > neg_inf
+                    x_safe = row_valid.select(fx.fma(rm, sc_m, neg_ref), zero)
+                    s = fx.Float32(fx.math.floor(x_safe)).to(fx.Int32) + fx.Int32(120)
                     s = (s < fx.Int32(1)).select(fx.Int32(1), s)
                     s = (s > fx.Int32(254)).select(fx.Int32(254), s)
-                    mult = fx.Int32((fx.Int32(254) - s) << fx.Int32(23)).bitcast(
-                        fx.Float32
-                    )
+                    s = row_valid.select(s, fx.Int32(127))
+                    offset = neg_ref + (fx.Int32(127) - s).to(fx.Float32)
+                    p = [
+                        fx.Float32(fx.exp2(fx.fma(v, sc_m, offset), fastmath="fast"))
+                        for v in scores[m]
+                    ]
+                    lane_sum = p[0]
+                    for val in p[1:]:
+                        lane_sum = lane_sum + val
+                    inv_mult = (s << fx.Int32(23)).bitcast(fx.Float32)
+                    st[M + m] = fx.fma(lane_sum, inv_mult, st[M + m])
                     p_words = []
                     for c in range_constexpr(CH):
-                        q0 = p[4 * c + 0] * mult
-                        q1 = p[4 * c + 1] * mult
-                        q2 = p[4 * c + 2] * mult
-                        q3 = p[4 * c + 3] * mult
                         lo = fx.rocdl.cvt_pk_fp8_f32(
-                            T.i32, q0, q1, fx.Int32(0), False
+                            T.i32,
+                            p[4 * c + 0],
+                            p[4 * c + 1],
+                            llvm.mlir_undef(T.i32),
+                            False,
                         )
                         p_words.append(
                             fx.Int32(
                                 fx.rocdl.cvt_pk_fp8_f32(
-                                    T.i32, q2, q3, lo, True
+                                    T.i32, p[4 * c + 2], p[4 * c + 3], lo, True
                                 )
                             )
                         )
-                    p_words.extend(
-                        fx.Int32(0) for _ in range_constexpr(8 - len(p_words))
+                    p_op = fx.Vector.from_elements(
+                        p_words + [p_buf[m][i] for i in range_constexpr(CH, 8)],
+                        dtype=fx.Int32,
                     )
                     p_ops.append(
                         (
-                            fx.Vector.from_elements(p_words, dtype=fx.Int32),
+                            p_op,
                             fx.Int32(s * fx.Int32(0x01010101)),
                         )
                     )
+                else:
+                    p = []
+                    for v in scores[m]:
+                        e = fx.Float32(
+                            fx.exp2(fx.fma(v, sc_m, neg_ref), fastmath="fast")
+                        )
+                        p.append(e)
+                        st[M + m] = st[M + m] + e
+                        if const_expr(len(p) % width == 0):
+                            p_ops.append(
+                                fx.Vector.from_elements(
+                                    p[len(p) - width :], dtype=fx.Float32
+                                ).to(fx.BFloat16)
+                            )
             return st, p_ops
 
         if const_expr(not PV_MX):
@@ -897,7 +921,7 @@ def compile_pa_decode_pingpong(
             )
             v_tr_layout = fx.make_layout(4, 1)
 
-        def pv(stage, p_flat, st):
+        def pv(stage, p_flat, st, v_buf=None):
             """O += P V for a stage; the transpose read gives lane j dim j of
             tokens 4g + k, k = 0..3, in its 16-lane group."""
             _, v_stage = stage_bases(stage)
@@ -908,6 +932,8 @@ def compile_pa_decode_pingpong(
             ]
 
             if const_expr(PV_MX):
+                v_buf = list(v_buf)
+
                 def v_parts(nb):
                     words = []
                     for b in range_constexpr(CH // 2):
@@ -918,10 +944,12 @@ def compile_pa_decode_pingpong(
                         v = fx.Vector(raw)
                         words.append(v[0])
                         words.append(v[1])
-                    words.extend(
-                        fx.Int32(0) for _ in range_constexpr(8 - len(words))
+                    slot_i = nb % 2
+                    v_buf[slot_i] = fx.Vector.from_elements(
+                        words + [v_buf[slot_i][i] for i in range_constexpr(CH, 8)],
+                        dtype=fx.Int32,
                     )
-                    return fx.Vector.from_elements(words, dtype=fx.Int32)
+                    return v_buf[slot_i]
 
                 v_cur = v_parts(0)
                 for nb in range_constexpr(NB):
@@ -968,9 +996,12 @@ def compile_pa_decode_pingpong(
                             o_acc[m][nb] = mfma(
                                 mma_k16, o_acc[m][nb], parts[0], p_flat[m]
                             )
-            return st[: 2 * M] + [
+            out = st[: 2 * M] + [
                 o_acc[m][nb] for m in range_constexpr(M) for nb in range_constexpr(NB)
             ]
+            if const_expr(PV_MX):
+                out = out + v_buf
+            return out
 
         V_CVT_CHUNKS = (TILE * V_CPR) // (NWAVES * WAVE)
         if const_expr(IS_FP8 and not PV_MX):
@@ -1027,6 +1058,12 @@ def compile_pa_decode_pingpong(
                 convert_v(stage)
                 gpu.barrier()
             s_flat = qk(stage)
+            if const_expr(PV_MX):
+                st, p_flat = soft(
+                    it, s_flat, state[:STATE], masked, state[STATE : STATE + M]
+                )
+                out_st = pv(stage, p_flat, st, state[STATE + M : STATE + M + 2])
+                return out_st[:STATE] + [p_op for p_op, _ in p_flat] + out_st[STATE:]
             st, p_flat = soft(it, s_flat, state, masked)
             return pv(stage, p_flat, st)
 
