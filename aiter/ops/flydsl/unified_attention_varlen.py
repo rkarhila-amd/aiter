@@ -222,7 +222,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
     kernel_name = (
         f"pa_decode_pingpong_persist_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}"
         f"_mtp{QLEN}_m{M}r{R}c{CH}_s{STAGES}_direct"
-        + ("_mx32_v3" if MX32 else "")
+        + ("_mx32_v4" if MX32 else "")
         + abl_suffix
     )
     # Online-softmax state: [m (1 for mx32, else M), l (1 for mx32, else M),
@@ -997,20 +997,18 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                     s = (s > fx.Int32(254)).select(fx.Int32(254), s)
                     s = row_valid.select(s, fx.Int32(127))
                     offset = nref + (fx.Int32(127) - s).to(fx.Float32)
-                    scale2 = fx.full(2, eff_scale_log2, fx.Float32)
-                    off2 = fx.full(2, offset, fx.Float32)
+                    # Scalar FMAs: packed FP32 (v_pk_fma_f32) stalled hundreds of cycles beside
+                    # the sibling wave's MFMAs (ATT, v2 / v3), as the non-MX path's
+                    # no_packed_fp32_attrs anticipates.
                     p = []
-                    for i in range_constexpr(0, len(vals), 2):
-                        v2 = fx.Vector.from_elements(
-                            [vals[i], vals[i + 1]], dtype=fx.Float32
+                    for v in vals:
+                        e = fx.Float32(
+                            fx.exp2(fx.fma(v, eff_scale_log2, offset), fastmath="fast")
                         )
-                        arg2 = fx.fma(v2, scale2, off2)
-                        for b in range_constexpr(2):
-                            e = fx.Float32(fx.exp2(fx.Float32(arg2[b]), fastmath="fast"))
-                            p.append(e)
-                            if const_expr(hk is not None):
-                                for load in hk.get(len(p) - 1, []):
-                                    load()
+                        p.append(e)
+                        if const_expr(hk is not None):
+                            for load in hk.get(len(p) - 1, []):
+                                load()
                     return p, s
 
                 p, s = exp_scores_mx(st[0], loads)
@@ -1785,7 +1783,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         v_descale: fx.Pointer,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
-        kernel_kwargs = {} if MX32 else {"value_attrs": no_packed_fp32_attrs()}
+        kernel_kwargs = {"value_attrs": no_packed_fp32_attrs()}
         pa_decode_pingpong_kernel(
             pmax,
             psum,
