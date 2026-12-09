@@ -1582,19 +1582,19 @@ def compile_pa_decode_pingpong(
             if grp == 0:
                 gpu.barrier()
         elif const_expr(PIPE):
-            results = init
-            if t_begin < t_end:
-                if issuer == 0:
-                    fx.rocdl.s_waitcnt(vmcnt=0)
-                gpu.barrier()
-                s0 = qk(0)
-                carry = list(init) + list(s0)
-                t_loop_end = t_end - 1
-                t_loop_split = (t_split < t_loop_end).select(t_split, t_loop_end)
-                for tile_i, c_in in range(t_begin, t_loop_split, 1, init=carry):
-                    c_mid = yield pipe_step(fx.Int32(tile_i), c_in, False)
-                for tile_i, c_in in range(t_loop_split, t_loop_end, 1, init=c_mid):
-                    c_out = yield pipe_step(fx.Int32(tile_i), c_in, True)
+            if issuer == 0:
+                fx.rocdl.s_waitcnt(vmcnt=0)
+            gpu.barrier()
+            s0 = qk(0)
+            carry = list(init) + list(s0)
+            t_loop_end = t_end - 1
+            t_loop_split = (t_split < t_loop_end).select(t_split, t_loop_end)
+            for tile_i, c_in in range(t_begin, t_loop_split, 1, init=carry):
+                c_mid = yield pipe_step(fx.Int32(tile_i), c_in, False)
+            for tile_i, c_in in range(t_loop_split, t_loop_end, 1, init=c_mid):
+                c_out = yield pipe_step(fx.Int32(tile_i), c_in, True)
+
+            def _pipe_epilogue():
                 state_last = c_out[: STATE + 3]
                 s_last = c_out[STATE + 3 :]
                 st_last, p_last = soft(
@@ -1610,11 +1610,15 @@ def compile_pa_decode_pingpong(
                     st_last,
                     state_last[STATE + 1 : STATE + 3],
                 )
-                results = (
+                return (
                     out_last[:STATE]
                     + [p_op for p_op, _ in p_last]
                     + out_last[STATE:]
                 )
+
+            results = init
+            if t_begin < t_end:
+                results = _pipe_epilogue()
         else:
             for tile_i, state in range(t_begin, t_split, 1, init=init):
                 interior = yield step(fx.Int32(tile_i), state, False)
