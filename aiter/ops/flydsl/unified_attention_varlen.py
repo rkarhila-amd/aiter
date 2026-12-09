@@ -903,10 +903,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                                 keep = tok_off <= rel
                                 v = keep.select(v, neg_inf)
                             vals.append(v)
-                mx = vals[0]
+                lane_mx = vals[0]
                 for v in vals[1:]:
-                    mx = fx.maxnumf(mx, v)
-                rm = _row_max2_h(mx)
+                    lane_mx = fx.maxnumf(lane_mx, v)
+                rm = _row_max2_h(lane_mx)
                 row_valid = rm > neg_inf
 
                 def exp_scores_mx(nref, hk=None):
