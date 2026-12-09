@@ -222,7 +222,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
     kernel_name = (
         f"pa_decode_pingpong_persist_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}"
         f"_mtp{QLEN}_m{M}r{R}c{CH}_s{STAGES}_direct"
-        + ("_mx32_v4" if MX32 else "")
+        + ("_mx32_v5" if MX32 else "")
         + abl_suffix
     )
     # Online-softmax state: [m (1 for mx32, else M), l (1 for mx32, else M),
@@ -971,9 +971,15 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                                 keep = tok_off <= rel
                                 v = keep.select(v, neg_inf)
                             vals.append(v)
-                lane_mx = vals[0]
-                for v in vals[1:]:
-                    lane_mx = fx.maxnumf(lane_mx, v)
+                # Tree reduction: a serial max chain is latency-bound (ATT v4: 21 max ops
+                # ~190 cycles of the softmax phase).
+                xs = list(vals)
+                while len(xs) > 1:
+                    nxt = [fx.maxnumf(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
+                    if len(xs) % 2:
+                        nxt.append(xs[-1])
+                    xs = nxt
+                lane_mx = xs[0]
                 rm = _row_max2_h(lane_mx)
                 row_valid = rm > neg_inf
 
