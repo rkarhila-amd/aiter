@@ -543,13 +543,6 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 rs = fx.rocdl.get_buffer_rsrc(
                     fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(nrec)))
                 )
-                rs_empty = (
-                    None
-                    if exact
-                    else fx.rocdl.get_buffer_rsrc(
-                        fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(0)))
-                    )
-                )
                 for j in range_constexpr(copies):
                     if const_expr(exact):
                         wave_idx_c = warp * copies + j
@@ -559,9 +552,14 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                         wave_idx_c = (wave_idx < wave_copies).select(
                             wave_idx, fx.Int32(0)
                         )
-                        rs_j = rs if const_expr(j == 0) else (
-                            wave_idx < wave_copies
-                        ).select(rs, rs_empty)
+                        if const_expr(j == 0):
+                            rs_j = rs
+                        else:
+                            # select the record count, not the resource (a buffer resource is not a DSL value)
+                            nrec_j = uniform((wave_idx < wave_copies).select(nrec, fx.Int32(0)))
+                            rs_j = fx.rocdl.get_buffer_rsrc(
+                                fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(nrec_j)))
+                            )
                     loads.append(
                         lambda j=j, rs_j=rs_j, wave_idx_c=wave_idx_c: load_kv_tile(
                             rs_j, lds_off + wave_idx_c * (WAVE * 16), voffs[j]
