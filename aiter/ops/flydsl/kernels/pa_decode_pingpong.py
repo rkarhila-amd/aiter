@@ -74,6 +74,7 @@ def compile_pa_decode_pingpong(
     pair_ctas=False,
     kv_dtype="bf16",
     qk_fp8=False,
+    pv_mx=False,
     fp8_experiment="",
     fp8_stages=0,
 ):
@@ -102,6 +103,7 @@ def compile_pa_decode_pingpong(
     assert kv_dtype in ("bf16", "fp8"), f"unsupported kv_dtype: {kv_dtype}"
     IS_FP8 = kv_dtype == "fp8"
     assert IS_FP8 or not qk_fp8, "qk_fp8 requires kv_dtype='fp8'"
+    assert IS_FP8 or not pv_mx, "pv_mx requires kv_dtype='fp8'"
     assert IS_FP8 or not fp8_experiment, "fp8_experiment requires kv_dtype='fp8'"
     assert IS_FP8 or fp8_stages == 0, "fp8_stages requires kv_dtype='fp8'"
     assert fp8_stages in (0, 2, 3, 4), (
@@ -124,6 +126,8 @@ def compile_pa_decode_pingpong(
         # Four waves on two 40 KiB stages fit two CTAs per CU, so one CTA's Q
         # load and output store overlap the other's tiles.
         M, R, CH = 2, 4, 4
+    PV_MX = bool(IS_FP8 and pv_mx and CH >= 2)
+    assert not (PV_MX and skip_v_convert), "pv_mx cannot be combined with skip_v_convert"
     SLOT_TOKENS = 16 * CH
     S = TILE // SLOT_TOKENS
     NWAVES = R * S
@@ -153,7 +157,7 @@ def compile_pa_decode_pingpong(
     V_CPR = DV // 16 if IS_FP8 else DV // 8
     K_STAGE = TILE * K_ROW
     V_FP8_STAGE = TILE * V_ROW if IS_FP8 else 0
-    V_STAGE = TILE * V_BF16_ROW
+    V_STAGE = 0 if PV_MX else TILE * V_BF16_ROW
     STAGE = K_STAGE + V_FP8_STAGE + V_STAGE
     # Waves form ISSUERS groups that take turns per tile; a group's previous
     # tile is its only one in flight when it waits, so vmcnt(0) covers exactly
@@ -219,6 +223,8 @@ def compile_pa_decode_pingpong(
         kernel_name += f"_qs{SPLIT}"
     if IS_FP8 and qk_fp8:
         kernel_name += "_qk8"
+    if PV_MX:
+        kernel_name += "_pvmx"
     if IS_FP8 and fp8_experiment:
         kernel_name += f"_x{fp8_experiment.replace(',', '-')}"
     if IS_FP8 and fp8_stages > 0:
@@ -579,17 +585,37 @@ def compile_pa_decode_pingpong(
                 [c * 16 * K_ROW + (kk // 2) * 128 for kk in range_constexpr(KK)]
                 for c in range_constexpr(CH)
             ]
-        vswz = ((g * 4 + kq) & 7) << 1
-        v_tok = ts * SLOT_TOKENS + g * 4 + kq
-        v_lds = [
-            K_STAGE
-            + V_FP8_STAGE
-            + v_tok * V_BF16_ROW
-            + ((nb * 2 + qq // 2) ^ vswz) * 16
-            + (qq % 2) * 8
-            for nb in range_constexpr(NB)
-        ]
-        v_imm = [c * 16 * V_BF16_ROW for c in range_constexpr(CH)]
+        if const_expr(PV_MX):
+            def v_tr8_lds_off(nb):
+                """Per-lane LDS byte offset in a stage for ds_read_b64_tr_b8 of V^T
+                at 16-dim block nb (first 8-row block; +32*V_ROW for the second
+                when CH == 4)."""
+                # [hypothesis] Within each 16-lane group, lane l16 supplies the
+                # address of row r = l16 // 2 (token ts*SLOT_TOKENS + (r//4)*16 +
+                # 4*g + r%4), bytes 8*(l16%2)..+7 inside swizzled chunk nb ^ (tok & 7).
+                r = l16 >> 1
+                tok = ts * SLOT_TOKENS + (r // 4) * 16 + g * 4 + (r % 4)
+                return (
+                    K_STAGE
+                    + tok * V_ROW
+                    + (nb ^ (tok & 7)) * 16
+                    + (l16 & 1) * 8
+                )
+
+            v_lds = [v_tr8_lds_off(nb) for nb in range_constexpr(NB)]
+            v_imm = [b * 32 * V_ROW for b in range_constexpr(CH // 2)]
+        else:
+            vswz = ((g * 4 + kq) & 7) << 1
+            v_tok = ts * SLOT_TOKENS + g * 4 + kq
+            v_lds = [
+                K_STAGE
+                + V_FP8_STAGE
+                + v_tok * V_BF16_ROW
+                + ((nb * 2 + qq // 2) ^ vswz) * 16
+                + (qq % 2) * 8
+                for nb in range_constexpr(NB)
+            ]
+            v_imm = [c * 16 * V_BF16_ROW for c in range_constexpr(CH)]
 
         # Raw-score state [m (M), l (M), O (M * NB)]: m is a row-uniform
         # reference, rescaled only when a score exceeds it by RESCALE_LOG2 in
@@ -656,13 +682,13 @@ def compile_pa_decode_pingpong(
 
         mma_k32 = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.BFloat16))
         mma_k16 = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
-        if const_expr(IS_FP8 and qk_fp8):
+        if const_expr(IS_FP8 and (qk_fp8 or PV_MX)):
             mma_f8 = fx.make_mma_atom(
                 fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float8E4M3FN)
             )
             neutral_e8m0 = fx.Int32(0x7F7F7F7F)
 
-            def mfma_fp8(acc, a, b):
+            def mfma_fp8(acc, a, b, scale_a=neutral_e8m0, scale_b=neutral_e8m0):
                 a_frag = fx.make_rmem_tensor(8, fx.Int32)
                 a_frag.store(fx.Vector(a))
                 b_frag = fx.make_rmem_tensor(8, fx.Int32)
@@ -675,8 +701,8 @@ def compile_pa_decode_pingpong(
                     a_frag,
                     b_frag,
                     c_frag,
-                    scale_a=neutral_e8m0,
-                    scale_b=neutral_e8m0,
+                    scale_a=scale_a,
+                    scale_b=scale_b,
                 )
                 return fx.Vector(c_frag.load())
 
@@ -812,16 +838,64 @@ def compile_pa_decode_pingpong(
                     )
                     p.append(e)
                     st[M + m] = st[M + m] + e
-                    if const_expr(len(p) % width == 0):
+                    if const_expr(not PV_MX and len(p) % width == 0):
                         p_ops.append(
                             fx.Vector.from_elements(
                                 p[len(p) - width :], dtype=fx.Float32
                             ).to(fx.BFloat16)
                         )
+                if const_expr(PV_MX):
+                    # Quantize P per (row l16, wave's 16*CH tokens) to MXFP8
+                    # with a power-of-two e8m0 scale s = exp_biased(rowmax) - 7
+                    # clamped to [1, 254], so rowmax / 2^(s - 127) < 256 <= 448.
+                    rowmax = p[0]
+                    for val in p[1:]:
+                        rowmax = fx.maxnumf(rowmax, val)
+                    for sh in (16, 32):
+                        rowmax = fx.maxnumf(
+                            rowmax, fx.Float32(fx.gpu.shuffle_xor(rowmax, sh, WAVE))
+                        )
+                    exp_biased = (
+                        rowmax.bitcast(fx.Int32) >> fx.Int32(23)
+                    ) & fx.Int32(0xFF)
+                    s = exp_biased - fx.Int32(7)
+                    s = (s < fx.Int32(1)).select(fx.Int32(1), s)
+                    s = (s > fx.Int32(254)).select(fx.Int32(254), s)
+                    mult = fx.Int32((fx.Int32(254) - s) << fx.Int32(23)).bitcast(
+                        fx.Float32
+                    )
+                    p_words = []
+                    for c in range_constexpr(CH):
+                        q0 = p[4 * c + 0] * mult
+                        q1 = p[4 * c + 1] * mult
+                        q2 = p[4 * c + 2] * mult
+                        q3 = p[4 * c + 3] * mult
+                        lo = fx.rocdl.cvt_pk_fp8_f32(
+                            T.i32, q0, q1, fx.Int32(0), False
+                        )
+                        p_words.append(
+                            fx.Int32(
+                                fx.rocdl.cvt_pk_fp8_f32(
+                                    T.i32, q2, q3, lo, True
+                                )
+                            )
+                        )
+                    p_words.extend(
+                        fx.Int32(0) for _ in range_constexpr(8 - len(p_words))
+                    )
+                    p_ops.append(
+                        (
+                            fx.Vector.from_elements(p_words, dtype=fx.Int32),
+                            fx.Int32(s * fx.Int32(0x01010101)),
+                        )
+                    )
             return st, p_ops
 
-        v_tr_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans(16, 64), fx.BFloat16)
-        v_tr_layout = fx.make_layout(4, 1)
+        if const_expr(not PV_MX):
+            v_tr_atom = fx.make_copy_atom(
+                fx.rocdl.cdna4.LDSReadTrans(16, 64), fx.BFloat16
+            )
+            v_tr_layout = fx.make_layout(4, 1)
 
         def pv(stage, p_flat, st):
             """O += P V for a stage; the transpose read gives lane j dim j of
@@ -833,41 +907,73 @@ def compile_pa_decode_pingpong(
                 for m in range_constexpr(M)
             ]
 
-            def v_parts(nb):
-                parts = []
-                for c in range_constexpr(CH):
-                    v_reg = fx.make_rmem_tensor(v_tr_layout, fx.BFloat16)
-                    v_src = lds.pointer(v_stage[nb] + v_imm[c], fx.BFloat16)
-                    fx.copy(v_tr_atom, fx.make_view(v_src, v_tr_layout), v_reg)
-                    parts.append(fx.Vector(v_reg.load()))
-                return parts
+            if const_expr(PV_MX):
+                def v_parts(nb):
+                    words = []
+                    for b in range_constexpr(CH // 2):
+                        raw = fx.rocdl.ds_read_tr8_b64(
+                            fx.Vector.make_type(2, fx.Int32),
+                            lds.pointer(v_stage[nb] + v_imm[b], fx.Int32).llvm_ptr,
+                        ).result
+                        v = fx.Vector(raw)
+                        words.append(v[0])
+                        words.append(v[1])
+                    words.extend(
+                        fx.Int32(0) for _ in range_constexpr(8 - len(words))
+                    )
+                    return fx.Vector.from_elements(words, dtype=fx.Int32)
 
-            v_cur = v_parts(0)
-            for nb in range_constexpr(NB):
-                parts = v_cur
-                v_cur = v_parts(nb + 1) if nb + 1 < NB else None
-                for m in range_constexpr(M):
-                    if const_expr(CH > 1):
-                        for j in range_constexpr(CH // 2):
-                            v_op = fx.Vector.from_elements(
-                                [
-                                    parts[2 * j + c][i]
-                                    for c in range_constexpr(2)
-                                    for i in range_constexpr(4)
-                                ],
-                                dtype=fx.BFloat16,
-                            )
+                v_cur = v_parts(0)
+                for nb in range_constexpr(NB):
+                    v_op = v_cur
+                    v_cur = v_parts(nb + 1) if nb + 1 < NB else None
+                    for m in range_constexpr(M):
+                        p_op, p_scale = p_flat[m]
+                        o_acc[m][nb] = mfma_fp8(
+                            o_acc[m][nb],
+                            v_op,
+                            p_op,
+                            scale_a=neutral_e8m0,
+                            scale_b=p_scale,
+                        )
+            else:
+                def v_parts(nb):
+                    parts = []
+                    for c in range_constexpr(CH):
+                        v_reg = fx.make_rmem_tensor(v_tr_layout, fx.BFloat16)
+                        v_src = lds.pointer(v_stage[nb] + v_imm[c], fx.BFloat16)
+                        fx.copy(v_tr_atom, fx.make_view(v_src, v_tr_layout), v_reg)
+                        parts.append(fx.Vector(v_reg.load()))
+                    return parts
+
+                v_cur = v_parts(0)
+                for nb in range_constexpr(NB):
+                    parts = v_cur
+                    v_cur = v_parts(nb + 1) if nb + 1 < NB else None
+                    for m in range_constexpr(M):
+                        if const_expr(CH > 1):
+                            for j in range_constexpr(CH // 2):
+                                v_op = fx.Vector.from_elements(
+                                    [
+                                        parts[2 * j + c][i]
+                                        for c in range_constexpr(2)
+                                        for i in range_constexpr(4)
+                                    ],
+                                    dtype=fx.BFloat16,
+                                )
+                                o_acc[m][nb] = mfma(
+                                    mma_k32, o_acc[m][nb], v_op, p_flat[m * pairs + j]
+                                )
+                        else:
                             o_acc[m][nb] = mfma(
-                                mma_k32, o_acc[m][nb], v_op, p_flat[m * pairs + j]
+                                mma_k16, o_acc[m][nb], parts[0], p_flat[m]
                             )
-                    else:
-                        o_acc[m][nb] = mfma(mma_k16, o_acc[m][nb], parts[0], p_flat[m])
             return st[: 2 * M] + [
                 o_acc[m][nb] for m in range_constexpr(M) for nb in range_constexpr(NB)
             ]
 
         V_CVT_CHUNKS = (TILE * V_CPR) // (NWAVES * WAVE)
-        if const_expr(IS_FP8):
+        if const_expr(IS_FP8 and not PV_MX):
             assert V_CVT_CHUNKS * NWAVES * WAVE == TILE * V_CPR
 
         def convert_v(stage):
@@ -917,7 +1023,7 @@ def compile_pa_decode_pingpong(
             # Tile it + ISSUERS has tile it's issuers.
             if (issuer == rel % ISSUERS) & (nxt < t_end):
                 issue(nxt, nxt_stage)
-            if const_expr(IS_FP8 and not skip_v_convert):
+            if const_expr(IS_FP8 and not PV_MX and not skip_v_convert):
                 convert_v(stage)
                 gpu.barrier()
             s_flat = qk(stage)
