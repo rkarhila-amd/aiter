@@ -108,6 +108,12 @@ TILE = 64
 SUM_LOG2 = 8
 SUM_LIMIT = float(2**SUM_LOG2)
 NREF_UNSET = float(2.0**126)
+# Rescale threshold for the MX32 path: the per-tile e8m0 scale already keeps
+# quantized P in fp8 range, so the running reference only needs to keep the
+# fp32 O and l accumulators in range. Rescaling when a row's max in exp2
+# units against the current reference exceeds 2**MX_RESCALE_LOG2 keeps every
+# unscaled P <= 2**16, far inside fp32 over 1M tokens.
+MX_RESCALE_LOG2 = 16
 
 
 def _fp8_varlen_mx() -> bool:
@@ -216,7 +222,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
     kernel_name = (
         f"pa_decode_pingpong_persist_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}"
         f"_mtp{QLEN}_m{M}r{R}c{CH}_s{STAGES}_direct"
-        + ("_mx32" if MX32 else "")
+        + ("_mx32_v2" if MX32 else "")
         + abl_suffix
     )
     # Online-softmax state: [m (1 for mx32, else M), l (1 for mx32, else M),
@@ -677,7 +683,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         # NREF_UNSET marks a row with no reference yet: every finite score then
         # exponentiates to inf, which the tile-sum test catches. l is per lane.
         if const_expr(MX32):
-            init = [fx.Float32(NREF_UNSET), zero] + [
+            init = [fx.Float32(NREF_UNSET), fx.full(16, 0.0, fx.Float32)] + [
                 fx.full(16, 0.0, fx.Float32) for _ in range_constexpr(NB32)
             ]
             limit_lane = context - valid + (rb * M + (n32 // 16))
@@ -698,7 +704,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 alpha = fx.Float32(fx.exp2(ms_old - ms_new, fastmath="fast"))
                 m_new = -ms_new
                 alpha_b = fx.full(16, alpha, fx.Float32)
-                return [m_new, st[1] * alpha] + [
+                return [m_new, st[1] * alpha_b] + [
                     st[2 + nb32] * alpha_b for nb32 in range_constexpr(NB32)
                 ]
             out_m = []
@@ -752,6 +758,8 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 fx.rocdl.cdna4.MFMA_Scale(32, 32, 64, fx.Float8E4M3FN)
             )
             neutral_e8m0 = fx.Int32(0x7F7F7F7F)
+            # Constant all-ones e4m3 (1.0 = 0x38) operand for row-sum l on the matrix core.
+            ones_fp8 = _pin(fx.full(8, fx.Int32(0x38383838), fx.Int32))
 
             def mfma_fp8_32(acc, a, b, scale_a=neutral_e8m0, scale_b=neutral_e8m0):
                 a_frag = fx.make_rmem_tensor(8, fx.Int32)
@@ -950,9 +958,6 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                     s1 = s_flat[1].bitcast(fx.Int32)
                     p_words = [s0[j] ^ s1[j] for j in range_constexpr(8)]
                     p_op = fx.Vector.from_elements(p_words, dtype=fx.Int32)
-                    st[1] = st[1] + (
-                        fx.Float32(s_flat[0][8]) + fx.Float32(s_flat[1][8])
-                    )
                     return st, [(p_op, neutral_e8m0)]
                 lane_tok = it * TILE + 4 * h
                 vals = []
@@ -972,6 +977,15 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 rm = _row_max2_h(lane_mx)
                 row_valid = rm > neg_inf
 
+                st = list(state)
+                rm_exp = row_valid.select(fx.fma(rm, eff_scale_log2, st[0]), zero)
+                over = row_valid & (
+                    (st[0] >= fx.Float32(NREF_UNSET))
+                    | (rm_exp > fx.Float32(MX_RESCALE_LOG2))
+                )
+                if any_lane(over):
+                    st = rescale(st, [rm])
+
                 def exp_scores_mx(nref, hk=None):
                     x_safe = row_valid.select(fx.fma(rm, eff_scale_log2, nref), zero)
                     t = x_safe.to(fx.Int32)
@@ -983,30 +997,23 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                     s = (s > fx.Int32(254)).select(fx.Int32(254), s)
                     s = row_valid.select(s, fx.Int32(127))
                     offset = nref + (fx.Int32(127) - s).to(fx.Float32)
+                    scale2 = fx.full(2, eff_scale_log2, fx.Float32)
+                    off2 = fx.full(2, offset, fx.Float32)
                     p = []
-                    for v in vals:
-                        e = fx.Float32(
-                            fx.exp2(fx.fma(v, eff_scale_log2, offset), fastmath="fast")
+                    for i in range_constexpr(0, len(vals), 2):
+                        v2 = fx.Vector.from_elements(
+                            [vals[i], vals[i + 1]], dtype=fx.Float32
                         )
-                        p.append(e)
-                        if const_expr(hk is not None):
-                            for load in hk.get(len(p) - 1, []):
-                                load()
-                    parts = [p[k] for k in range_constexpr(4)]
-                    for k in range_constexpr(4, len(p)):
-                        parts[k % 4] = parts[k % 4] + p[k]
-                    lane_sum = (parts[0] + parts[1]) + (parts[2] + parts[3])
-                    inv_mult = (s << fx.Int32(23)).bitcast(fx.Float32)
-                    tsum = lane_sum * inv_mult
-                    return p, s, tsum
+                        arg2 = fx.fma(v2, scale2, off2)
+                        for b in range_constexpr(2):
+                            e = fx.Float32(fx.exp2(fx.Float32(arg2[b]), fastmath="fast"))
+                            p.append(e)
+                            if const_expr(hk is not None):
+                                for load in hk.get(len(p) - 1, []):
+                                    load()
+                    return p, s
 
-                st = list(state)
-                p, s, tsum = exp_scores_mx(st[0], loads)
-                over = tsum > fx.Float32(SUM_LIMIT)
-                if any_lane(over):
-                    st = rescale(st, [rm])
-                    p, s, tsum = exp_scores_mx(st[0])
-                st[1] = st[1] + tsum
+                p, s = exp_scores_mx(st[0], loads)
                 p_words = []
                 for j in range_constexpr(8):
                     lo = fx.rocdl.cvt_pk_fp8_f32(
@@ -1148,6 +1155,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         def pv_accumulate(stage, p_flat, st, v_override=None):
             """O += P V for a stage."""
             if const_expr(MX32):
+                l_acc = st[1]
                 o_acc = [st[2 + nb32] for nb32 in range_constexpr(NB32)]
                 p_op, p_scale = p_flat[0]
                 v_cur = (
@@ -1179,7 +1187,27 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                             scale_a=neutral_e8m0,
                             scale_b=p_scale,
                         )
-                return st[:2] + o_acc
+                if const_expr(abl_nopv):
+                    l_i32 = l_acc.bitcast(fx.Int32)
+                    l_acc = fx.Vector.from_elements(
+                        [
+                            l_i32[i]
+                            ^ ones_fp8[i % 8]
+                            ^ p_op[i % 8]
+                            ^ (p_scale if i == 0 else fx.Int32(0))
+                            for i in range_constexpr(16)
+                        ],
+                        dtype=fx.Int32,
+                    ).bitcast(fx.Float32)
+                else:
+                    l_acc = mfma_fp8_32(
+                        l_acc,
+                        ones_fp8,
+                        p_op,
+                        scale_a=neutral_e8m0,
+                        scale_b=p_scale,
+                    )
+                return [st[0], l_acc] + o_acc
 
             pairs = CH // 2
             o_acc = [
@@ -1245,6 +1273,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 for _ in range_constexpr(NB32):
                     fx.rocdl.sched_mfma(1)
                     fx.rocdl.sched_dsrd(3)
+                fx.rocdl.sched_mfma(1)
                 for _ in range_constexpr(2 * (D // 64)):
                     fx.rocdl.sched_mfma(1)
                     fx.rocdl.sched_dsrd(2)
@@ -1337,7 +1366,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             split ones as FP32 partials with m and l."""
             if const_expr(MX32):
                 m_row = (final[0] < fx.Float32(NREF_UNSET)).select(-final[0], neg_inf)
-                l_row = final[1] + fx.Float32(fx.gpu.shuffle_xor(final[1], 32, WAVE))
+                l_row = fx.Float32(final[1][0])
                 m_swap = fx.Float32(fx.gpu.shuffle_xor(m_row, 16, WAVE))
                 l_swap = fx.Float32(fx.gpu.shuffle_xor(l_row, 16, WAVE))
                 is_m1 = (g & 1) != 0
@@ -1736,6 +1765,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         v_descale: fx.Pointer,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
+        kernel_kwargs = {} if MX32 else {"value_attrs": no_packed_fp32_attrs()}
         pa_decode_pingpong_kernel(
             pmax,
             psum,
@@ -1757,8 +1787,9 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             k_descale,
             v_descale,
             # Packed FP32 softmax VALU stalls behind the sibling wave's MFMAs and
-            # added 40-47 SGPR spills.
-            value_attrs=no_packed_fp32_attrs(),
+            # added 40-47 SGPR spills on the BF16/non-MX FP8 paths; MX32 uses
+            # packed FMAs for the exp2 arguments.
+            **kernel_kwargs,
         ).launch(grid=(n_ctas, 1, 1), block=(NWAVES * WAVE, 1, 1), stream=stream)
 
     pa_decode_pingpong_launch.compile_hints.update(waves_per_eu=2, fastmath="contract")
