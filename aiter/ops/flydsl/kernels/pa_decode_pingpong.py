@@ -859,7 +859,11 @@ def compile_pa_decode_pingpong(
                     rm = rowmax_raw[m]
                     row_valid = rm > neg_inf
                     x_safe = row_valid.select(fx.fma(rm, sc_m, neg_ref), zero)
-                    s = fx.Float32(fx.math.floor(x_safe)).to(fx.Int32) + fx.Int32(120)
+                    t = x_safe.to(fx.Int32)
+                    floor_i = t - (t.to(fx.Float32) > x_safe).select(
+                        fx.Int32(1), fx.Int32(0)
+                    )
+                    s = floor_i + fx.Int32(120)
                     s = (s < fx.Int32(1)).select(fx.Int32(1), s)
                     s = (s > fx.Int32(254)).select(fx.Int32(254), s)
                     s = row_valid.select(s, fx.Int32(127))
