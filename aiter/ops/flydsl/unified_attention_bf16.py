@@ -51,7 +51,9 @@ routes.
 ``AITER_FLYDSL_FP8_PV`` (default 0) enables MXFP8 P quantization and
 ``v_mfma_f32_16x16x128_f8f6f4`` (1) or ``v_mfma_f32_32x32x64_f8f6f4`` (2,
 ``CH == 2`` only) PV without V-to-BF16 LDS conversion on FP8 uniform and
-window routes (``CH`` >= 2).
+window routes (``CH`` >= 2), or (3, requires ``AITER_FLYDSL_FP8_QK=1`` and
+``CH == 2``, falling back to 2 / 1) ``v_mfma_f32_32x32x64_f8f6f4`` for both
+QK and PV.
 
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
