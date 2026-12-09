@@ -502,15 +502,18 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 nrec = uniform((nrec > 0).select(nrec, 0))
                 addr = uniform64(base + zext(ptile) * (row * TILE))
                 rs = cdna_raw_buffer_resource(addr, nrec)
-                rs_empty = None if exact else cdna_raw_buffer_resource(addr, fx.Int32(0))
                 for j in range_constexpr(copies):
                     if const_expr(exact):
                         rs_j = rs
                     else:
                         wave_idx = j * NWAVES + warp
-                        rs_j = rs if const_expr(j == 0) else (
-                            wave_idx < wave_copies
-                        ).select(rs, rs_empty)
+                        if const_expr(j == 0):
+                            rs_j = rs
+                        else:
+                            # select the record count, not the resource (not a DSL value)
+                            rs_j = cdna_raw_buffer_resource(
+                                addr, uniform((wave_idx < wave_copies).select(nrec, fx.Int32(0)))
+                            )
                     loads.append(
                         lambda j=j, rs_j=rs_j: load_kv_tile(
                             rs_j, stage_off + lds8[j], voffs[j]
