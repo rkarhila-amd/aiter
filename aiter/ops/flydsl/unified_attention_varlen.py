@@ -222,7 +222,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
     kernel_name = (
         f"pa_decode_pingpong_persist_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}"
         f"_mtp{QLEN}_m{M}r{R}c{CH}_s{STAGES}_direct"
-        + ("_mx32_v2" if MX32 else "")
+        + ("_mx32_v3" if MX32 else "")
         + abl_suffix
     )
     # Online-softmax state: [m (1 for mx32, else M), l (1 for mx32, else M),
@@ -1269,14 +1269,22 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         def schedule_pv_qk():
             """One MFMA wave a SIMD: keep the PV and QK LDS reads LDS_READ_LEAD MFMAs ahead."""
             if const_expr(MX32):
-                fx.rocdl.sched_dsrd(4)
-                for _ in range_constexpr(NB32):
+                # QK of the next tile first (its scores land while the PV MFMAs run, so
+                # the next softmax does not wait on them), then PV + the l MFMA. K: 2
+                # b128 reads a QK MFMA, V^T: 4 tr8 reads a PV MFMA, issued under the
+                # last QK MFMAs.
+                n_qk = 2 * (D // 64)
+                fx.rocdl.sched_dsrd(6)
+                for i in range_constexpr(n_qk):
                     fx.rocdl.sched_mfma(1)
-                    fx.rocdl.sched_dsrd(3)
-                fx.rocdl.sched_mfma(1)
-                for _ in range_constexpr(2 * (D // 64)):
+                    if const_expr(i < 3):
+                        fx.rocdl.sched_dsrd(2)
+                    elif const_expr(i < n_qk):
+                        fx.rocdl.sched_dsrd(4)
+                for i in range_constexpr(NB32 + 1):
                     fx.rocdl.sched_mfma(1)
-                    fx.rocdl.sched_dsrd(2)
+                    if const_expr(i == 0):
+                        fx.rocdl.sched_dsrd(4)
                 return
             n_ds = (NB * (CH // 2) + KK * CH) if IS_FP8 else ((NB + KK) * CH)
             n_mfma = M * NB * (CH // 2) + M * KK * CH
@@ -1336,16 +1344,28 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             # The wave in its MFMA phase wins issue over the sibling's softmax.
             set_priority(1)
             # The last tile's lookahead QK reads a stale stage; it is unused.
-            state = pv_accumulate(
-                smod(rel) if srel is None else srel % STAGES,
-                p_flat,
-                st,
-                v_override=v_preload,
-            )
-            s_next = qk_scores(
-                smod(rel + 1) if srel is None else (srel + 1) % STAGES,
-                k_override=k_preload,
-            )
+            if const_expr(MX32):
+                s_next = qk_scores(
+                    smod(rel + 1) if srel is None else (srel + 1) % STAGES,
+                    k_override=k_preload,
+                )
+                state = pv_accumulate(
+                    smod(rel) if srel is None else srel % STAGES,
+                    p_flat,
+                    st,
+                    v_override=v_preload,
+                )
+            else:
+                state = pv_accumulate(
+                    smod(rel) if srel is None else srel % STAGES,
+                    p_flat,
+                    st,
+                    v_override=v_preload,
+                )
+                s_next = qk_scores(
+                    smod(rel + 1) if srel is None else (srel + 1) % STAGES,
+                    k_override=k_preload,
+                )
             schedule_pv_qk()
             set_priority(0)
             # Group 1: its share of tile it + 2 has landed (tile it + 3's, just
