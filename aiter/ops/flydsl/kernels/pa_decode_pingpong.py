@@ -108,6 +108,7 @@ def compile_pa_decode_pingpong(
     pv_mx=0,
     fp8_experiment="",
     fp8_stages=0,
+    pipeline=False,
 ):
     """The tile kernel's launch for one geometry.
 
@@ -139,8 +140,9 @@ def compile_pa_decode_pingpong(
     assert IS_FP8 or not pv_mx_int, "pv_mx requires kv_dtype='fp8'"
     assert IS_FP8 or not fp8_experiment, "fp8_experiment requires kv_dtype='fp8'"
     assert IS_FP8 or fp8_stages == 0, "fp8_stages requires kv_dtype='fp8'"
-    assert fp8_stages in (0, 2, 3, 4), (
-        f"fp8_stages must be 0, 2, 3, or 4, got {fp8_stages}"
+    assert IS_FP8 or not pipeline, "pipeline requires kv_dtype='fp8'"
+    assert fp8_stages in (0, 2, 3, 4, 5), (
+        f"fp8_stages must be 0, 2, 3, 4, or 5, got {fp8_stages}"
     )
     exp_flags = {f.strip() for f in fp8_experiment.split(",") if f.strip()}
     unknown_exp = exp_flags - {"skip_v_convert", "skip_k_convert", "skip_v_dma"}
@@ -171,19 +173,14 @@ def compile_pa_decode_pingpong(
     if PV_MX in (2, 3):
         assert M == 2, f"pv_mx={PV_MX} requires M == 2, got {M}"
     assert not (PV_MX and skip_v_convert), "pv_mx cannot be combined with skip_v_convert"
+    PIPE = bool(pipeline) and PV_MX == 3
+    assert PIPE or fp8_stages <= 4, "fp8_stages=5 requires pipeline=True with pv_mx=3"
     SLOT_TOKENS = 16 * CH
     S = TILE // SLOT_TOKENS
     NWAVES = R * S
     # Staggered prefill: two groups of one wave per SIMD, alternating tiles.
     stagger = NWAVES == 8 and S == 1
     assert not (IS_FP8 and stagger), "fp8 KV is not supported with staggered prefill"
-    # Four 40 KiB D192/V128 stages fill gfx950's 160 KiB LDS; a window's few
-    # tiles gain nothing from a deeper ring, which the stagger still needs.
-    stages = (
-        fp8_stages
-        if (IS_FP8 and fp8_stages > 0)
-        else (4 if stagger else 2 if window else 3)
-    )
     D = head_dim
     DV = value_dim
     GQA = query_group_size
@@ -202,11 +199,46 @@ def compile_pa_decode_pingpong(
     V_FP8_STAGE = TILE * V_ROW if IS_FP8 else 0
     V_STAGE = 0 if PV_MX else TILE * V_BF16_ROW
     STAGE = K_STAGE + V_FP8_STAGE + V_STAGE
+    MERGE_O = M * 16 * DV * 4
+    MERGE_RB = MERGE_O + 2 * M * 16 * 4
+    # Four 40 KiB D192/V128 stages fill gfx950's 160 KiB LDS; a window's few
+    # tiles gain nothing from a deeper ring, which the stagger still needs.
+    # For pipeline=True (pv_mx=3), pick the largest stage count in (5, 4, 3)
+    # that fits in 160 KiB LDS and has a valid issuer split.
+    if PIPE and fp8_stages == 0:
+        stages = 0
+        for s_cand in (5, 4, 3):
+            lead_cand = max(s_cand - 2, 2)
+            lds_cand = max(s_cand * STAGE, (S - 1) * R * MERGE_RB)
+            has_issuers = any(
+                NWAVES % d == 0 for d in range(lead_cand, s_cand)
+            )
+            if lds_cand <= 160 * 1024 and has_issuers:
+                stages = s_cand
+                break
+        assert stages >= 3, "no valid stage count fits in 160 KiB LDS for pipeline"
+    else:
+        stages = (
+            fp8_stages
+            if (IS_FP8 and fp8_stages > 0)
+            else (4 if stagger else 2 if window else 3)
+        )
+    assert not (PIPE and stages < 3), (
+        f"pipeline requires stages >= 3, got {stages}"
+    )
     # Waves form ISSUERS groups that take turns per tile; a group's previous
     # tile is its only one in flight when it waits, so vmcnt(0) covers exactly
     # that tile.
-    ISSUERS = 2 if stagger else stages - 1
-    LEAD = stages - 1
+    if PIPE:
+        LEAD = max(stages - 2, 2)
+        valid_issuers = [d for d in range(LEAD, stages) if NWAVES % d == 0]
+        assert valid_issuers, (
+            f"no valid issuer count in [{LEAD}, {stages}) splits NWAVES ({NWAVES})"
+        )
+        ISSUERS = max(valid_issuers)
+    else:
+        ISSUERS = 2 if stagger else stages - 1
+        LEAD = stages - 1
     GROUP_WAVES = NWAVES // ISSUERS
     assert GROUP_WAVES * ISSUERS == NWAVES, (
         f"issuer groups ({ISSUERS}) must split NWAVES ({NWAVES}) evenly"
@@ -230,8 +262,6 @@ def compile_pa_decode_pingpong(
     TILES_PER_PLAN = KV_COMPUTE_BLOCK // TILE
     # Merge scratch per (token slot > 0, row block): O [M][16 rows][DV] f32,
     # then m and l per row.
-    MERGE_O = M * 16 * DV * 4
-    MERGE_RB = MERGE_O + 2 * M * 16 * 4
     total_bytes = max(stages * STAGE, (S - 1) * R * MERGE_RB)
     if PV_MX in (2, 3):
         assert total_bytes >= NWAVES * 32 * 32 * 4, (
@@ -278,6 +308,8 @@ def compile_pa_decode_pingpong(
         kernel_name += "_pvmx32"
     elif PV_MX:
         kernel_name += "_pvmx"
+    if PIPE:
+        kernel_name += "_pp"
     if IS_FP8 and fp8_experiment:
         kernel_name += f"_x{fp8_experiment.replace(',', '-')}"
     if IS_FP8 and fp8_stages > 0:
@@ -1501,6 +1533,34 @@ def compile_pa_decode_pingpong(
             gpu.barrier()
             return list(state) + list(s_next)
 
+        def pipe_step(it, carry, masked):
+            # Software-pipelined pv_mx=3 tile loop: iteration t reads K of t+1
+            # and V of t, overlapping QK(t+1) MFMAs and K LDS reads with
+            # softmax(t) VALU and PV(t).
+            rel = it - t_begin
+            state = carry[: STATE + 3]
+            s_cur = carry[STATE + 3 :]
+            if issuer == (rel + 1) % ISSUERS:
+                fx.rocdl.s_waitcnt(vmcnt=0)
+            gpu.barrier()
+            nxt = it + LEAD
+            nxt_stage = smod(rel + LEAD)
+            if (issuer == (rel + LEAD) % ISSUERS) & (nxt < t_end):
+                issue(nxt, nxt_stage)
+            s_next = qk(smod(rel + 1))
+            st, p_flat = soft(
+                it, s_cur, state[:STATE], masked, state[STATE : STATE + 1]
+            )
+            out_st = pv(
+                smod(rel), p_flat, st, state[STATE + 1 : STATE + 3]
+            )
+            return (
+                out_st[:STATE]
+                + [p_op for p_op, _ in p_flat]
+                + out_st[STATE:]
+                + list(s_next)
+            )
+
         if const_expr(stagger):
             # Prologue: tile 0 ready for group 0's QK, then group 1 falls one
             # phase behind.
@@ -1521,6 +1581,40 @@ def compile_pa_decode_pingpong(
             results = c_out[:STATE]
             if grp == 0:
                 gpu.barrier()
+        elif const_expr(PIPE):
+            results = init
+            if t_begin < t_end:
+                if issuer == 0:
+                    fx.rocdl.s_waitcnt(vmcnt=0)
+                gpu.barrier()
+                s0 = qk(0)
+                carry = list(init) + list(s0)
+                t_loop_end = t_end - 1
+                t_loop_split = (t_split < t_loop_end).select(t_split, t_loop_end)
+                for tile_i, c_in in range(t_begin, t_loop_split, 1, init=carry):
+                    c_mid = yield pipe_step(fx.Int32(tile_i), c_in, False)
+                for tile_i, c_in in range(t_loop_split, t_loop_end, 1, init=c_mid):
+                    c_out = yield pipe_step(fx.Int32(tile_i), c_in, True)
+                state_last = c_out[: STATE + 3]
+                s_last = c_out[STATE + 3 :]
+                st_last, p_last = soft(
+                    t_loop_end,
+                    s_last,
+                    state_last[:STATE],
+                    True,
+                    state_last[STATE : STATE + 1],
+                )
+                out_last = pv(
+                    smod(t_loop_end - t_begin),
+                    p_last,
+                    st_last,
+                    state_last[STATE + 1 : STATE + 3],
+                )
+                results = (
+                    out_last[:STATE]
+                    + [p_op for p_op, _ in p_last]
+                    + out_last[STATE:]
+                )
         else:
             for tile_i, state in range(t_begin, t_split, 1, init=init):
                 interior = yield step(fx.Int32(tile_i), state, False)

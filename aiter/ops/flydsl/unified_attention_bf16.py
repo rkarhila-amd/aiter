@@ -41,9 +41,9 @@ or ``AITER_UNIFIED_ATTN_FLYDSL=0`` opts out if it regresses there.
 ``skip_v_convert``, ``skip_k_convert``, ``skip_v_dma``) for FP8 ping-pong
 kernel cost experiments; outputs are invalid when set, never use in production.
 
-``AITER_FLYDSL_FP8_STAGES`` is a measurement-only knob (2, 3, or 4; default 0 =
-unchanged) overriding the FP8 ping-pong pipeline depth on uniform and window
-routes.
+``AITER_FLYDSL_FP8_STAGES`` is a measurement-only knob (2, 3, 4, or 5 with
+``AITER_FLYDSL_FP8_PIPE=1``; default 0 = unchanged) overriding the FP8 ping-pong
+pipeline depth on uniform and window routes.
 
 ``AITER_FLYDSL_FP8_QK`` (default 0) enables FP8 Q quantization and
 ``v_mfma_f32_16x16x128_f8f6f4`` QK on FP8 uniform and window routes.
@@ -54,6 +54,9 @@ routes.
 window routes (``CH`` >= 2), or (3, requires ``AITER_FLYDSL_FP8_QK=1`` and
 ``CH == 2``, falling back to 2 / 1) ``v_mfma_f32_32x32x64_f8f6f4`` for both
 QK and PV.
+
+``AITER_FLYDSL_FP8_PIPE`` (default 0) enables the software-pipelined tile loop
+for ``pv_mx == 3``.
 
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
@@ -196,6 +199,10 @@ def _fp8_qk() -> bool:
 def _fp8_pv() -> int:
     val = os.environ.get("AITER_FLYDSL_FP8_PV", "0").strip()
     return int(val) if val else 0
+
+
+def _fp8_pipe() -> bool:
+    return os.environ.get("AITER_FLYDSL_FP8_PIPE", "0") != "0"
 
 
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
@@ -807,6 +814,8 @@ def _unified_attention_varlen(
             pv_mode = _fp8_pv()
             if pv_mode:
                 extra_compile["pv_mx"] = pv_mode
+            if _fp8_pipe():
+                extra_compile["pipeline"] = True
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
@@ -970,6 +979,8 @@ def _unified_attention_uniform(
             pv_mode = _fp8_pv()
             if pv_mode:
                 extra_compile["pv_mx"] = pv_mode
+            if _fp8_pipe():
+                extra_compile["pipeline"] = True
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
@@ -1150,6 +1161,8 @@ def _unified_attention_window(
             pv_mode = _fp8_pv()
             if pv_mode:
                 extra_compile["pv_mx"] = pv_mode
+            if _fp8_pipe():
+                extra_compile["pipeline"] = True
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
