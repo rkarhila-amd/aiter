@@ -131,6 +131,17 @@ def _row_max2_h(x):
     return fx.maxnumf(c, d)
 
 
+def _tree_max(xs):
+    """Max of a list as a balanced tree (module level: plain Python, outside the AST rewrite)."""
+    xs = list(xs)
+    while len(xs) > 1:
+        nxt = [fx.maxnumf(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
+        if len(xs) % 2:
+            nxt.append(xs[-1])
+        xs = nxt
+    return xs[0]
+
+
 def shared_ptr(elem_ty):
     """LDS pointer type of elem_ty with its element alignment (a byte-base recast drops it)."""
     return fx.PointerType.get(
@@ -973,13 +984,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                             vals.append(v)
                 # Tree reduction: a serial max chain is latency-bound (ATT v4: 21 max ops
                 # ~190 cycles of the softmax phase).
-                xs = list(vals)
-                while len(xs) > 1:
-                    nxt = [fx.maxnumf(xs[i], xs[i + 1]) for i in range(0, len(xs) - 1, 2)]
-                    if len(xs) % 2:
-                        nxt.append(xs[-1])
-                    xs = nxt
-                lane_mx = xs[0]
+                lane_mx = _tree_max(vals)
                 rm = _row_max2_h(lane_mx)
                 row_valid = rm > neg_inf
 
