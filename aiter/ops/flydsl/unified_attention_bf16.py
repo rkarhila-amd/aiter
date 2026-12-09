@@ -45,6 +45,9 @@ kernel cost experiments; outputs are invalid when set, never use in production.
 unchanged) overriding the FP8 ping-pong pipeline depth on uniform and window
 routes.
 
+``AITER_FLYDSL_FP8_QK`` (default 0) enables FP8 Q quantization and
+``v_mfma_f32_16x16x128_f8f6f4`` QK on FP8 uniform and window routes.
+
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
 
@@ -177,6 +180,10 @@ def _fp8_stages() -> int:
     # Measurement-only knob for FP8 ping-pong pipeline depth (0 = unchanged).
     val = os.environ.get("AITER_FLYDSL_FP8_STAGES", "").strip()
     return int(val) if val else 0
+
+
+def _fp8_qk() -> bool:
+    return os.environ.get("AITER_FLYDSL_FP8_QK", "0") != "0"
 
 
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
@@ -783,6 +790,8 @@ def _unified_attention_varlen(
         kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
         extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
         if is_fp8:
+            if _fp8_qk():
+                extra_compile["qk_fp8"] = True
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
@@ -941,6 +950,8 @@ def _unified_attention_uniform(
         kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
         extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
         if is_fp8:
+            if _fp8_qk():
+                extra_compile["qk_fp8"] = True
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
@@ -1116,6 +1127,8 @@ def _unified_attention_window(
         kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
         extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
         if is_fp8:
+            if _fp8_qk():
+                extra_compile["qk_fp8"] = True
             fp8_exp = _fp8_experiment()
             if fp8_exp:
                 extra_compile["fp8_experiment"] = fp8_exp
