@@ -507,13 +507,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                         rs_j = rs
                     else:
                         wave_idx = j * NWAVES + warp
-                        if const_expr(j == 0):
-                            rs_j = rs
-                        else:
-                            # select the record count, not the resource (not a DSL value)
-                            rs_j = cdna_raw_buffer_resource(
-                                addr, uniform((wave_idx < wave_copies).select(nrec, fx.Int32(0)))
-                            )
+                        # Spare copies (wave_idx >= wave_copies) reload copy 0 into copy 0's LDS
+                        # slot with the real bound: identical bytes, so the duplicate write is
+                        # benign (a zero-bound load would still write zeros over copy 0).
+                        rs_j = rs
                     loads.append(
                         lambda j=j, rs_j=rs_j: load_kv_tile(
                             rs_j, stage_off + lds8[j], voffs[j]
@@ -555,14 +552,10 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                         wave_idx_c = (wave_idx < wave_copies).select(
                             wave_idx, fx.Int32(0)
                         )
-                        if const_expr(j == 0):
-                            rs_j = rs
-                        else:
-                            # select the record count, not the resource (a buffer resource is not a DSL value)
-                            nrec_j = uniform((wave_idx < wave_copies).select(nrec, fx.Int32(0)))
-                            rs_j = fx.rocdl.get_buffer_rsrc(
-                                fx.get_iter(ptr_buf_tensor(addr, num_records_bytes=fx.Int64(nrec_j)))
-                            )
+                        # Spare copies (wave_idx >= wave_copies) reload copy 0 into copy 0's LDS
+                        # slot with the real bound: identical bytes, so the duplicate write is
+                        # benign (a zero-bound load would still write zeros over copy 0).
+                        rs_j = rs
                     loads.append(
                         lambda j=j, rs_j=rs_j, wave_idx_c=wave_idx_c: load_kv_tile(
                             rs_j, lds_off + wave_idx_c * (WAVE * 16), voffs[j]
