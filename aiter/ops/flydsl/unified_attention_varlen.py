@@ -156,6 +156,20 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
     IS_FP8 = kv_dtype == "fp8"
     MX32 = bool(mx32)
     assert IS_FP8 or not MX32, "mx32 requires kv_dtype='fp8'"
+    # Measurement-only ablation switches for the MX32 path (not for production).
+    _ablate_raw = os.environ.get("AITER_FLYDSL_VARLEN_ABLATE", "").strip()
+    _ablate = {t.strip() for t in _ablate_raw.split(",") if t.strip()}
+    _valid_ablate = {"nodma", "nokv_lds", "nosoftmax", "noqk", "nopv"}
+    _unknown_ablate = _ablate - _valid_ablate
+    assert not _unknown_ablate, (
+        f"unknown AITER_FLYDSL_VARLEN_ABLATE tokens: {sorted(_unknown_ablate)}"
+    )
+    abl_nodma = MX32 and ("nodma" in _ablate)
+    abl_nokv_lds = MX32 and ("nokv_lds" in _ablate)
+    abl_nosoftmax = MX32 and ("nosoftmax" in _ablate)
+    abl_noqk = MX32 and ("noqk" in _ablate)
+    abl_nopv = MX32 and ("nopv" in _ablate)
+    abl_suffix = ("_abl_" + "_".join(sorted(_ablate))) if (MX32 and _ablate) else ""
     assert block_size >= TILE and block_size & (block_size - 1) == 0
     D, DV, GQA, QLEN = _HEAD_DIM, _VALUE_DIM, _GQA, _QUERY_BLOCK
     M, R, CH = LAYOUT
@@ -203,6 +217,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         f"pa_decode_pingpong_persist_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}"
         f"_mtp{QLEN}_m{M}r{R}c{CH}_s{STAGES}_direct"
         + ("_mx32" if MX32 else "")
+        + abl_suffix
     )
     # Online-softmax state: [m (1 for mx32, else M), l (1 for mx32, else M),
     # O (NB32 for mx32, else M * NB)].
@@ -763,7 +778,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             t.store(fx.Vector(value))
             return t
 
-        def qk_scores(stage):
+        def qk_scores(stage, k_override=None):
             """S = K Q^T for a stage: lane (g, l16) of chunk c holds token
             16c + 4g + i, row l16 (or for mx32, lane (h, n32) holds
             D[8j + 4h + k][n32] per 32-token half)."""
@@ -795,17 +810,57 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                     )
 
                 n_kk = D // 64
+                if const_expr(abl_noqk):
+                    s_halves = []
+                    for th in range_constexpr(2):
+                        acc = fx.Vector.from_elements(
+                            [fx.Int32(0) for _ in range_constexpr(8)], dtype=fx.Int32
+                        )
+                        for kk in range_constexpr(n_kk):
+                            k_cur = (
+                                k_override
+                                if const_expr(k_override is not None)
+                                else k_chunk32(th, kk)
+                            )
+                            acc = fx.Vector.from_elements(
+                                [
+                                    acc[w] ^ k_cur[w] ^ q_ops[kk][w]
+                                    for w in range_constexpr(8)
+                                ],
+                                dtype=fx.Int32,
+                            )
+                        s_halves.append(
+                            fx.Vector.from_elements(
+                                [
+                                    (
+                                        (acc[i % 8] & fx.Int32(0x007FFFFF))
+                                        | fx.Int32(0x3F000000)
+                                    ).bitcast(fx.Float32)
+                                    for i in range_constexpr(16)
+                                ],
+                                dtype=fx.Float32,
+                            )
+                        )
+                    return s_halves
+
                 s_halves = []
-                k_cur = k_chunk32(0, 0)
+                k_cur = (
+                    k_override
+                    if const_expr(k_override is not None)
+                    else k_chunk32(0, 0)
+                )
                 for th in range_constexpr(2):
                     s_acc = fx.full(16, 0.0, fx.Float32)
                     for kk in range_constexpr(n_kk):
-                        if const_expr(kk + 1 < n_kk):
-                            k_next = k_chunk32(th, kk + 1)
-                        elif const_expr(th == 0):
-                            k_next = k_chunk32(1, 0)
+                        if const_expr(k_override is None):
+                            if const_expr(kk + 1 < n_kk):
+                                k_next = k_chunk32(th, kk + 1)
+                            elif const_expr(th == 0):
+                                k_next = k_chunk32(1, 0)
+                            else:
+                                k_next = None
                         else:
-                            k_next = None
+                            k_next = k_override
                         s_acc = mfma_fp8_32(s_acc, k_cur, q_ops[kk])
                         k_cur = k_next
                     s_halves.append(s_acc)
@@ -885,6 +940,20 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             """Online softmax of one tile's scores: (state with O rescaled, P).
             loads: the DMA thunks to issue after the exp2 of each score index."""
             if const_expr(MX32):
+                if const_expr(abl_nosoftmax):
+                    if const_expr(loads is not None):
+                        for k in sorted(loads.keys()):
+                            for load in loads[k]:
+                                load()
+                    st = list(state)
+                    s0 = s_flat[0].bitcast(fx.Int32)
+                    s1 = s_flat[1].bitcast(fx.Int32)
+                    p_words = [s0[j] ^ s1[j] for j in range_constexpr(8)]
+                    p_op = fx.Vector.from_elements(p_words, dtype=fx.Int32)
+                    st[1] = st[1] + (
+                        fx.Float32(s_flat[0][8]) + fx.Float32(s_flat[1][8])
+                    )
+                    return st, [(p_op, neutral_e8m0)]
                 lane_tok = it * TILE + 4 * h
                 vals = []
                 for th in range_constexpr(2):
@@ -1076,22 +1145,40 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 parts.append(fx.Vector(v_reg.load()))
             return parts
 
-        def pv_accumulate(stage, p_flat, st):
+        def pv_accumulate(stage, p_flat, st, v_override=None):
             """O += P V for a stage."""
             if const_expr(MX32):
                 o_acc = [st[2 + nb32] for nb32 in range_constexpr(NB32)]
                 p_op, p_scale = p_flat[0]
-                v_cur = read_v(stage, 0)
+                v_cur = (
+                    v_override
+                    if const_expr(v_override is not None)
+                    else read_v(stage, 0)
+                )
                 for nb32 in range_constexpr(NB32):
                     v_op = v_cur
-                    v_cur = read_v(stage, nb32 + 1) if nb32 + 1 < NB32 else None
-                    o_acc[nb32] = mfma_fp8_32(
-                        o_acc[nb32],
-                        v_op,
-                        p_op,
-                        scale_a=neutral_e8m0,
-                        scale_b=p_scale,
-                    )
+                    if const_expr(v_override is None):
+                        v_cur = read_v(stage, nb32 + 1) if nb32 + 1 < NB32 else None
+                    if const_expr(abl_nopv):
+                        o_i32 = o_acc[nb32].bitcast(fx.Int32)
+                        o_acc[nb32] = fx.Vector.from_elements(
+                            [
+                                o_i32[i]
+                                ^ v_op[i % 8]
+                                ^ p_op[i % 8]
+                                ^ (p_scale if i == 0 else fx.Int32(0))
+                                for i in range_constexpr(16)
+                            ],
+                            dtype=fx.Int32,
+                        ).bitcast(fx.Float32)
+                    else:
+                        o_acc[nb32] = mfma_fp8_32(
+                            o_acc[nb32],
+                            v_op,
+                            p_op,
+                            scale_a=neutral_e8m0,
+                            scale_b=p_scale,
+                        )
                 return st[:2] + o_acc
 
             pairs = CH // 2
@@ -1173,7 +1260,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         def smod(x):
             return x & (STAGES - 1)
 
-        def stagger_step(it, carry, masked, srel=None):
+        def stagger_step(it, carry, masked, srel=None, k_preload=None, v_preload=None):
             """One tile of the pipeline: online_softmax of tile it (issuing a later
             tile's DMA), then pv_accumulate of tile it and qk_scores of tile it + 1.
 
@@ -1190,8 +1277,12 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             # Group 0's softmax runs beside group 1's PV of tile it - 1, so it fills
             # tile it - 2's stage.
             xt = it + (LEAD - 1) + grp
-            loads = kv_tile_loads_lean(
-                xt, smod(rel + (LEAD - 1) + grp), fx.Int32(carry[STATE + S_COUNT])
+            loads = (
+                []
+                if const_expr(abl_nodma)
+                else kv_tile_loads_lean(
+                    xt, smod(rel + (LEAD - 1) + grp), fx.Int32(carry[STATE + S_COUNT])
+                )
             )
             # Next step's table entry, read now and carried: no SMEM wait in either phase.
             phys_next = load_phys(xt + 1)
@@ -1217,9 +1308,15 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             set_priority(1)
             # The last tile's lookahead QK reads a stale stage; it is unused.
             state = pv_accumulate(
-                smod(rel) if srel is None else srel % STAGES, p_flat, st
+                smod(rel) if srel is None else srel % STAGES,
+                p_flat,
+                st,
+                v_override=v_preload,
             )
-            s_next = qk_scores(smod(rel + 1) if srel is None else (srel + 1) % STAGES)
+            s_next = qk_scores(
+                smod(rel + 1) if srel is None else (srel + 1) % STAGES,
+                k_override=k_preload,
+            )
             schedule_pv_qk()
             set_priority(0)
             # Group 1: its share of tile it + 2 has landed (tile it + 3's, just
@@ -1428,10 +1525,11 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                 it_i = fx.Int32(tile_i)
                 rel_i = it_i - t_begin
                 xt_i = it_i + (LEAD - 1) + grp
-                for load in kv_tile_loads(
-                    xt_i, smod(rel_i + (LEAD - 1) + grp), xt_i < t_end
-                ):
-                    load()
+                if not const_expr(abl_nodma):
+                    for load in kv_tile_loads(
+                        xt_i, smod(rel_i + (LEAD - 1) + grp), xt_i < t_end
+                    ):
+                        load()
                 fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS)
                 gpu.barrier()
                 fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS)
@@ -1461,6 +1559,31 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             if grp == 1:
                 fx.rocdl.s_waitcnt(vmcnt=TILE_LOADS)
             gpu.barrier()
+            if const_expr(abl_nokv_lds):
+                k_stage0, _ = stage_bases(0)
+                kc0 = fx.ptr_load(
+                    fx.recast_iter(
+                        shared_ptr(fx.Int32),
+                        fx.add_offset(lds, fx.make_int_tuple(k_stage0[0] + k_imm[0][0])),
+                    ),
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+                kc1 = fx.ptr_load(
+                    fx.recast_iter(
+                        shared_ptr(fx.Int32),
+                        fx.add_offset(lds, fx.make_int_tuple(k_stage0[1] + k_imm[0][0])),
+                    ),
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+                k_preload = fx.Vector.from_elements(
+                    [kc0[i] for i in range_constexpr(4)]
+                    + [kc1[i] for i in range_constexpr(4)],
+                    dtype=fx.Int32,
+                )
+                v_preload = read_v(0, 0)
+            else:
+                k_preload = None
+                v_preload = None
             carry = list(init) + list(s0)
             carry.append(load_phys(fx.Int32(t_begin + (LEAD - 1) + grp)))
             # Loops on i32 bounds: a scalar compare (an index induction variable
@@ -1470,11 +1593,30 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
             t_four = t_begin + ((t_split - t_begin) & ~3)
             for tile_i in range(t_begin, t_four, 4):
                 for s4 in range_constexpr(4):
-                    carry = stagger_step(fx.Int32(tile_i) + s4, carry, False, s4)
+                    carry = stagger_step(
+                        fx.Int32(tile_i) + s4,
+                        carry,
+                        False,
+                        s4,
+                        k_preload=k_preload,
+                        v_preload=v_preload,
+                    )
             for tile_i in range(t_four, t_split, 1):
-                carry = stagger_step(fx.Int32(tile_i), carry, False)
+                carry = stagger_step(
+                    fx.Int32(tile_i),
+                    carry,
+                    False,
+                    k_preload=k_preload,
+                    v_preload=v_preload,
+                )
             for tile_i in range(t_split, t_end, 1):
-                carry = stagger_step(fx.Int32(tile_i), carry, True)
+                carry = stagger_step(
+                    fx.Int32(tile_i),
+                    carry,
+                    True,
+                    k_preload=k_preload,
+                    v_preload=v_preload,
+                )
             final = carry[:STATE]
             if grp == 0:
                 gpu.barrier()
