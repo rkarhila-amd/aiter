@@ -1,0 +1,4 @@
+gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
+gfx950,256,16384,6144,2048,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,83,1,303.631,flydsl_hgemm_abf16_wbf16_bf16_t256x256x64x2_ks1_w2x4x1_bias0_ktail0_gm4_pht_gfx950,0.0,1357.95,966.97
+gfx950,256,32768,6144,2048,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,83,1,604.7345,flydsl_hgemm_abf16_wbf16_bf16_t256x256x64x2_ks1_w2x4x1_bias0_ktail0_gm4_pht_gfx950,0.0,1363.63,929.39
+gfx950,256,65536,6144,2048,False,torch.bfloat16,torch.bfloat16,False,False,asm,10,1,1175.4554,_ZN5aiter24bf16gemm_bf16_tn_256x256E,0.0,1403.09,934.88
