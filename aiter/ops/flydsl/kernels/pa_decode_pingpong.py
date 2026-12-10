@@ -191,6 +191,9 @@ def compile_pa_decode_pingpong(
     else:
         LSUM_MFMA = False
         ORDER_PIPE = False
+    EXPCODE = (PV_MX == 3) and (
+        os.environ.get("AITER_FLYDSL_FP8_DEC_EXPCODE", "0") == "1"
+    )
     PIPE = (PV_MX == 4 and ORDER_PIPE) or (bool(pipeline) and PV_MX == 3)
     assert PIPE or fp8_stages <= 4, "fp8_stages=5 requires pipeline=True with pv_mx=3"
     SLOT_TOKENS = 16 * CH
@@ -326,6 +329,8 @@ def compile_pa_decode_pingpong(
         kernel_name += "_op" if ORDER_PIPE else "_oo"
     elif PV_MX == 3:
         kernel_name += "_mx32qk"
+        if EXPCODE:
+            kernel_name += "_ec"
     elif PV_MX == 2:
         kernel_name += "_pvmx32"
     elif PV_MX:
@@ -1198,32 +1203,82 @@ def compile_pa_decode_pingpong(
                                 k_next_stage[ri % 2] + k_imm[ri // 2], fx.Int32, 4
                             )
                 else:
-                    p = [
-                        fx.Float32(fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast"))
-                        for v in vals
-                    ]
-                if const_expr(PV_MX in (3, 4) and not LSUM_MFMA):
-                    lane_sum = p[0]
-                    for val in p[1:]:
+                    if const_expr(EXPCODE):
+                        # Schraudolph fp8 e4m3 code of 2^x is ~ 8x + 55.655;
+                        # guard !row_valid so 8 * (-inf/unset) doesn't overflow.
+                        scale_ec = fx.Float32(8.0) * sc_l
+                        offset_ec = row_valid.select(
+                            fx.fma(fx.Float32(8.0), offset, fx.Float32(55.655)), zero
+                        )
+                        p = [
+                            fx.Float32(fx.fma(v, scale_ec, offset_ec))
+                            for v in vals
+                        ]
+                    else:
+                        p = [
+                            fx.Float32(fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast"))
+                            for v in vals
+                        ]
+                if const_expr(EXPCODE):
+                    undef_i32 = llvm.mlir_undef(T.i32)
+                    p_words = [undef_i32] * 4
+                    for b in range_constexpr(4):
+                        b_idx = fx.Int32(b).ir_value()
+                        for j in range_constexpr(4):
+                            p_words[j] = llvm.call_intrinsic(
+                                T.i32,
+                                "llvm.amdgcn.cvt.pk.u8.f32",
+                                [p[4 * j + b].ir_value(), b_idx, p_words[j]],
+                                [],
+                                [],
+                            )
+                    p_words = [fx.Int32(w) for w in p_words]
+                    # Decode each packed fp8 e4m3 code c (c >= 8 -> bitcast((c << 20) + 0x3c000000);
+                    # c < 8 -> 0) so lane_sum matches the P that O uses without exp2.
+                    c_bias = fx.Int32(0x3C000000)
+                    c_min = fx.Int32(8)
+                    c_mask = fx.Int32(0xFF)
+                    p_vals = []
+                    for j in range_constexpr(4):
+                        w = p_words[j]
+                        for b in range_constexpr(4):
+                            c = (
+                                (w & c_mask)
+                                if b == 0
+                                else ((w >> fx.Int32(8 * b)) & c_mask)
+                            )
+                            v_bits = (c << fx.Int32(20)) + c_bias
+                            p_vals.append(
+                                (c >= c_min).select(v_bits.bitcast(fx.Float32), zero)
+                            )
+                    lane_sum = p_vals[0]
+                    for val in p_vals[1:]:
                         lane_sum = lane_sum + val
                     inv_mult = (s << fx.Int32(23)).bitcast(fx.Float32)
                     st[1] = fx.fma(lane_sum, inv_mult, st[1])
-                p_words = []
-                for j in range_constexpr(4):
-                    lo = fx.rocdl.cvt_pk_fp8_f32(
-                        T.i32,
-                        p[4 * j + 0],
-                        p[4 * j + 1],
-                        llvm.mlir_undef(T.i32),
-                        False,
-                    )
-                    p_words.append(
-                        fx.Int32(
-                            fx.rocdl.cvt_pk_fp8_f32(
-                                T.i32, p[4 * j + 2], p[4 * j + 3], lo, True
+                else:
+                    if const_expr(PV_MX in (3, 4) and not LSUM_MFMA):
+                        lane_sum = p[0]
+                        for val in p[1:]:
+                            lane_sum = lane_sum + val
+                        inv_mult = (s << fx.Int32(23)).bitcast(fx.Float32)
+                        st[1] = fx.fma(lane_sum, inv_mult, st[1])
+                    p_words = []
+                    for j in range_constexpr(4):
+                        lo = fx.rocdl.cvt_pk_fp8_f32(
+                            T.i32,
+                            p[4 * j + 0],
+                            p[4 * j + 1],
+                            llvm.mlir_undef(T.i32),
+                            False,
+                        )
+                        p_words.append(
+                            fx.Int32(
+                                fx.rocdl.cvt_pk_fp8_f32(
+                                    T.i32, p[4 * j + 2], p[4 * j + 3], lo, True
+                                )
                             )
                         )
-                    )
                 p_op = fx.Vector.from_elements(
                     p_words + [p_buf[0][i] for i in range_constexpr(4, 8)],
                     dtype=fx.Int32,
