@@ -1175,7 +1175,7 @@ def compile_pa_decode_pingpong(
                                 fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast")
                             )
                         )
-                        if idx in k_read_at:
+                        if const_expr(idx in k_read_at):
                             ri = k_read_at[idx]
                             k_raw[ri] = lds.load(
                                 k_next_stage[ri % 2] + k_imm[ri // 2], fx.Int32, 4
