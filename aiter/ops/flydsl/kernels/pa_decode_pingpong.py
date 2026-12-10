@@ -17,6 +17,7 @@ are computed but never stored; varlen padded queries repeat the last valid one
 and the reducer drops them.
 """
 
+import os
 from functools import cache
 
 import flydsl.compiler as flyc
@@ -176,7 +177,21 @@ def compile_pa_decode_pingpong(
     if PV_MX in (2, 3, 4):
         assert M == 2, f"pv_mx={PV_MX} requires M == 2, got {M}"
     assert not (PV_MX and skip_v_convert), "pv_mx cannot be combined with skip_v_convert"
-    PIPE = (PV_MX == 4) or (bool(pipeline) and PV_MX == 3)
+    if PV_MX == 4:
+        dec_lsum = os.environ.get("AITER_FLYDSL_FP8_DEC_LSUM", "lane").strip().lower()
+        assert dec_lsum in ("lane", "mfma"), (
+            f"AITER_FLYDSL_FP8_DEC_LSUM must be 'lane' or 'mfma', got {dec_lsum!r}"
+        )
+        dec_order = os.environ.get("AITER_FLYDSL_FP8_DEC_ORDER", "pipe").strip().lower()
+        assert dec_order in ("pipe", "orig"), (
+            f"AITER_FLYDSL_FP8_DEC_ORDER must be 'pipe' or 'orig', got {dec_order!r}"
+        )
+        LSUM_MFMA = dec_lsum == "mfma"
+        ORDER_PIPE = dec_order == "pipe"
+    else:
+        LSUM_MFMA = False
+        ORDER_PIPE = False
+    PIPE = (PV_MX == 4 and ORDER_PIPE) or (bool(pipeline) and PV_MX == 3)
     assert PIPE or fp8_stages <= 4, "fp8_stages=5 requires pipeline=True with pv_mx=3"
     SLOT_TOKENS = 16 * CH
     S = TILE // SLOT_TOKENS
@@ -307,6 +322,8 @@ def compile_pa_decode_pingpong(
         kernel_name += "_qk8"
     if PV_MX == 4:
         kernel_name += "_mx32g"
+        kernel_name += "_lm" if LSUM_MFMA else "_ll"
+        kernel_name += "_op" if ORDER_PIPE else "_oo"
     elif PV_MX == 3:
         kernel_name += "_mx32qk"
     elif PV_MX == 2:
@@ -828,14 +845,14 @@ def compile_pa_decode_pingpong(
         # reference, rescaled only when a score exceeds it by RESCALE_LOG2 in
         # the log2 domain; l is per lane.
         if const_expr(PV_MX in (3, 4)):
-            l_init = fx.full(16, 0.0, fx.Float32) if const_expr(PV_MX == 4) else zero
+            l_init = fx.full(16, 0.0, fx.Float32) if const_expr(LSUM_MFMA) else zero
             init = (
                 [neg_inf, l_init]
                 + [fx.full(16, 0.0, fx.Float32) for _ in range_constexpr(NB32)]
                 + [_pin(fx.full(8, 0, fx.Int32))]
                 + [_pin(fx.full(8, 0, fx.Int32)) for _ in range_constexpr(2)]
             )
-            if const_expr(PV_MX == 4):
+            if const_expr(LSUM_MFMA):
                 # Constant all-ones e4m3 (1.0 = 0x38) operand for row-sum l on the matrix core.
                 ones_fp8 = _pin(fx.full(8, fx.Int32(0x38383838), fx.Int32))
         elif const_expr(PV_MX == 2):
@@ -910,7 +927,7 @@ def compile_pa_decode_pingpong(
                     )
                 )
                 corr_b = fx.full(16, corr, fx.Float32)
-                l_scaled = st[1] * corr_b if const_expr(PV_MX == 4) else st[1] * corr
+                l_scaled = st[1] * corr_b if const_expr(LSUM_MFMA) else st[1] * corr
                 return [m_new, l_scaled] + [
                     st[2 + nb32] * corr_b for nb32 in range_constexpr(NB32)
                 ]
@@ -1185,7 +1202,7 @@ def compile_pa_decode_pingpong(
                         fx.Float32(fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast"))
                         for v in vals
                     ]
-                if const_expr(PV_MX == 3):
+                if const_expr(PV_MX in (3, 4) and not LSUM_MFMA):
                     lane_sum = p[0]
                     for val in p[1:]:
                         lane_sum = lane_sum + val
@@ -1389,7 +1406,7 @@ def compile_pa_decode_pingpong(
                         scale_a=neutral_e8m0,
                         scale_b=p_scale,
                     )
-                if const_expr(PV_MX == 4):
+                if const_expr(LSUM_MFMA):
                     l_acc = mfma_fp8_32(
                         st[1],
                         ones_fp8,
@@ -1533,7 +1550,7 @@ def compile_pa_decode_pingpong(
                 gpu.barrier()
             s_flat = qk(stage)
             if const_expr(PV_MX):
-                p_buf_n = 1 if const_expr(PV_MX in (2, 3)) else M
+                p_buf_n = 1 if const_expr(PV_MX in (2, 3, 4)) else M
                 st, p_flat = soft(
                     it, s_flat, state[:STATE], masked, state[STATE : STATE + p_buf_n]
                 )
@@ -1709,7 +1726,7 @@ def compile_pa_decode_pingpong(
             m_row = final[0] * eff_scale(0)
             l_row = (
                 fx.Float32(final[1][0])
-                if const_expr(PV_MX == 4)
+                if const_expr(LSUM_MFMA)
                 else final[1] + fx.Float32(fx.gpu.shuffle_xor(final[1], 32, WAVE))
             )
             m_swap = fx.Float32(fx.gpu.shuffle_xor(m_row, 16, WAVE))
