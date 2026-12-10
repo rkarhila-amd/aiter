@@ -40,6 +40,7 @@ TILE = 64
 # Scores may exceed the row's reference max by 2**RESCALE_LOG2 before P is
 # rescaled; BF16 P and f32 l and O hold that range.
 RESCALE_LOG2 = 8.0
+MX_RESCALE_LOG2 = 16.0
 
 
 def _permlane_swap(op, a, b):
@@ -135,7 +136,9 @@ def compile_pa_decode_pingpong(
     assert kv_dtype in ("bf16", "fp8"), f"unsupported kv_dtype: {kv_dtype}"
     IS_FP8 = kv_dtype == "fp8"
     pv_mx_int = int(pv_mx)
-    assert pv_mx_int in (0, 1, 2, 3), f"pv_mx must be 0, 1, 2, or 3, got {pv_mx}"
+    assert pv_mx_int in (0, 1, 2, 3, 4), (
+        f"pv_mx must be 0, 1, 2, 3, or 4, got {pv_mx}"
+    )
     assert IS_FP8 or not qk_fp8, "qk_fp8 requires kv_dtype='fp8'"
     assert IS_FP8 or not pv_mx_int, "pv_mx requires kv_dtype='fp8'"
     assert IS_FP8 or not fp8_experiment, "fp8_experiment requires kv_dtype='fp8'"
@@ -162,18 +165,18 @@ def compile_pa_decode_pingpong(
         # load and output store overlap the other's tiles.
         M, R, CH = 2, 4, 4
     if IS_FP8 and pv_mx_int and CH >= 2:
-        if pv_mx_int == 3:
-            PV_MX = 3 if (qk_fp8 and CH == 2) else (2 if CH == 2 else 1)
+        if pv_mx_int in (3, 4):
+            PV_MX = pv_mx_int if (qk_fp8 and CH == 2) else (2 if CH == 2 else 1)
         elif pv_mx_int == 2 and CH == 2:
             PV_MX = 2
         else:
             PV_MX = 1
     else:
         PV_MX = 0
-    if PV_MX in (2, 3):
+    if PV_MX in (2, 3, 4):
         assert M == 2, f"pv_mx={PV_MX} requires M == 2, got {M}"
     assert not (PV_MX and skip_v_convert), "pv_mx cannot be combined with skip_v_convert"
-    PIPE = bool(pipeline) and PV_MX == 3
+    PIPE = (PV_MX == 4) or (bool(pipeline) and PV_MX == 3)
     assert PIPE or fp8_stages <= 4, "fp8_stages=5 requires pipeline=True with pv_mx=3"
     SLOT_TOKENS = 16 * CH
     S = TILE // SLOT_TOKENS
@@ -263,7 +266,7 @@ def compile_pa_decode_pingpong(
     # Merge scratch per (token slot > 0, row block): O [M][16 rows][DV] f32,
     # then m and l per row.
     total_bytes = max(stages * STAGE, (S - 1) * R * MERGE_RB)
-    if PV_MX in (2, 3):
+    if PV_MX in (2, 3, 4):
         assert total_bytes >= NWAVES * 32 * 32 * 4, (
             f"total LDS {total_bytes} bytes too small for 32x32 O epilogue"
         )
@@ -286,9 +289,9 @@ def compile_pa_decode_pingpong(
         f"pa_decode_pingpong_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}_mtp{QLEN}"
         f"_m{M}r{R}c{CH}_s{stages}"
     )
-    # Online-softmax state: [m (1 for pv_mx=3, else M), l (1 for pv_mx=3, else M),
-    # O (NB32 for pv_mx in (2, 3), else M * NB)].
-    STATE = (2 if PV_MX == 3 else 2 * M) + (NB32 if PV_MX in (2, 3) else M * NB)
+    # Online-softmax state: [m (1 for pv_mx in (3, 4), else M), l (1 for pv_mx in (3, 4), else M),
+    # O (NB32 for pv_mx in (2, 3, 4), else M * NB)].
+    STATE = (2 if PV_MX in (3, 4) else 2 * M) + (NB32 if PV_MX in (2, 3, 4) else M * NB)
     if varlen:
         kernel_name += "_varlen"
     if DIRECT:
@@ -302,13 +305,15 @@ def compile_pa_decode_pingpong(
         kernel_name += f"_qs{SPLIT}"
     if IS_FP8 and qk_fp8:
         kernel_name += "_qk8"
-    if PV_MX == 3:
+    if PV_MX == 4:
+        kernel_name += "_mx32g"
+    elif PV_MX == 3:
         kernel_name += "_mx32qk"
     elif PV_MX == 2:
         kernel_name += "_pvmx32"
     elif PV_MX:
         kernel_name += "_pvmx"
-    if PIPE:
+    if PIPE and PV_MX != 4:
         kernel_name += "_pp"
     if IS_FP8 and fp8_experiment:
         kernel_name += f"_x{fp8_experiment.replace(',', '-')}"
@@ -411,7 +416,7 @@ def compile_pa_decode_pingpong(
         q_reg = fx.make_rmem_tensor(fx.make_layout(8, 1), fx.BFloat16)
         q_ops = []
         q_scales = []
-        if const_expr(PV_MX == 3):
+        if const_expr(PV_MX in (3, 4)):
             # B operand of 32x32x64 QK: lane (h, n32) holds row n32's fp8 Q
             # bytes 64*kk + 32*h .. +31 across kk = 0..D//64-1 (3 x 8 VGPRs).
             q_idx_lane = rb * M + (n32 // 16)
@@ -717,7 +722,7 @@ def compile_pa_decode_pingpong(
         # 4 chunks (fp8) of a K row, so those become instruction immediates over
         # 2 K and NB V bases.
         k_tok = ts * SLOT_TOKENS + l16
-        if const_expr(PV_MX == 3):
+        if const_expr(PV_MX in (3, 4)):
             k_tok32 = ts * SLOT_TOKENS + n32
             swz32 = (n32 >> 1) & 3
             k_lds = [
@@ -748,7 +753,7 @@ def compile_pa_decode_pingpong(
                 [c * 16 * K_ROW + (kk // 2) * 128 for kk in range_constexpr(KK)]
                 for c in range_constexpr(CH)
             ]
-        if const_expr(PV_MX == 3):
+        if const_expr(PV_MX in (3, 4)):
             def v_tr8_lds_off32_qk(nb32, b):
                 """Per-lane LDS byte offset in a stage for ds_read_tr8_b64 of V^T
                 at 32-dim block nb32 (read b = 0: j = 0, 1; b = 1: j = 2, 3)."""
@@ -822,13 +827,17 @@ def compile_pa_decode_pingpong(
         # Raw-score state [m (M), l (M), O (M * NB)]: m is a row-uniform
         # reference, rescaled only when a score exceeds it by RESCALE_LOG2 in
         # the log2 domain; l is per lane.
-        if const_expr(PV_MX == 3):
+        if const_expr(PV_MX in (3, 4)):
+            l_init = fx.full(16, 0.0, fx.Float32) if const_expr(PV_MX == 4) else zero
             init = (
-                [neg_inf, zero]
+                [neg_inf, l_init]
                 + [fx.full(16, 0.0, fx.Float32) for _ in range_constexpr(NB32)]
                 + [_pin(fx.full(8, 0, fx.Int32))]
                 + [_pin(fx.full(8, 0, fx.Int32)) for _ in range_constexpr(2)]
             )
+            if const_expr(PV_MX == 4):
+                # Constant all-ones e4m3 (1.0 = 0x38) operand for row-sum l on the matrix core.
+                ones_fp8 = _pin(fx.full(8, fx.Int32(0x38383838), fx.Int32))
         elif const_expr(PV_MX == 2):
             init = (
                 [neg_inf] * M
@@ -851,7 +860,7 @@ def compile_pa_decode_pingpong(
                     + [_pin(fx.full(8, 0, fx.Int32)) for _ in range_constexpr(M)]
                     + [_pin(fx.full(8, 0, fx.Int32)) for _ in range_constexpr(2)]
                 )
-        if const_expr(PV_MX == 3):
+        if const_expr(PV_MX in (3, 4)):
             limit_lane = context - valid + (rb * M + (n32 // 16))
             eff_scale_log2 = fx.Float32(scale_log2) * k_descale_f32 * q_scales[0]
             rescale_raw = fx.Float32(RESCALE_LOG2) / eff_scale_log2
@@ -876,14 +885,14 @@ def compile_pa_decode_pingpong(
         def eff_scale(m):
             return (
                 eff_scale_log2[m]
-                if const_expr(IS_FP8 and qk_fp8 and PV_MX != 3)
+                if const_expr(IS_FP8 and qk_fp8 and PV_MX not in (3, 4))
                 else eff_scale_log2
             )
 
         def resc_raw(m):
             return (
                 rescale_raw[m]
-                if const_expr(IS_FP8 and qk_fp8 and PV_MX != 3)
+                if const_expr(IS_FP8 and qk_fp8 and PV_MX not in (3, 4))
                 else rescale_raw
             )
 
@@ -891,7 +900,7 @@ def compile_pa_decode_pingpong(
             return (m_raw > neg_inf).select(m_raw * eff_scale(m), zero)
 
         def rescale(st, lmax, rowmax=None):
-            if const_expr(PV_MX == 3):
+            if const_expr(PV_MX in (3, 4)):
                 rmax = rowmax[0]
                 m_new = fx.maxnumf(st[0], rmax)
                 corr = fx.Float32(
@@ -901,7 +910,8 @@ def compile_pa_decode_pingpong(
                     )
                 )
                 corr_b = fx.full(16, corr, fx.Float32)
-                return [m_new, st[1] * corr] + [
+                l_scaled = st[1] * corr_b if const_expr(PV_MX == 4) else st[1] * corr
+                return [m_new, l_scaled] + [
                     st[2 + nb32] * corr_b for nb32 in range_constexpr(NB32)
                 ]
             out_m = []
@@ -968,7 +978,7 @@ def compile_pa_decode_pingpong(
                 )
                 return fx.Vector(c_frag.load())
 
-            if const_expr(PV_MX in (2, 3)):
+            if const_expr(PV_MX in (2, 3, 4)):
                 mma_f8_32 = fx.make_mma_atom(
                     fx.rocdl.cdna4.MFMA_Scale(32, 32, 64, fx.Float8E4M3FN)
                 )
@@ -1003,13 +1013,15 @@ def compile_pa_decode_pingpong(
             fx.gemm(atom, frags[0], frags[1], frags[2], frags[0])
             return fx.Vector(frags[0].load())
 
-        def qk(stage):
+        def qk(stage, k_preloaded=None):
             """S = K Q^T for a stage: lane (g, l16) of chunk c holds token
-            slot + 16c + 4g + i, row l16 (or for pv_mx=3, lane (h, n32) holds
+            slot + 16c + 4g + i, row l16 (or for pv_mx in (3, 4), lane (h, n32) holds
             D[8j + 4h + k][n32])."""
             k_stage, _ = stage_bases(stage)
-            if const_expr(PV_MX == 3):
+            if const_expr(PV_MX in (3, 4)):
                 def k_chunk32(kk):
+                    if const_expr(k_preloaded is not None):
+                        return k_preloaded[kk]
                     c0 = lds.load(k_stage[0] + k_imm[kk], fx.Int32, 4)
                     c1 = lds.load(k_stage[1] + k_imm[kk], fx.Int32, 4)
                     return fx.Vector.from_elements(
@@ -1101,9 +1113,9 @@ def compile_pa_decode_pingpong(
                 s_acc[m][c] for m in range_constexpr(M) for c in range_constexpr(CH)
             ]
 
-        def soft(it, s_flat, state, masked, p_buf=None):
+        def soft(it, s_flat, state, masked, p_buf=None, k_stage_next=None):
             """Online softmax of one tile's scores: (state with O rescaled, P)."""
-            if const_expr(PV_MX == 3):
+            if const_expr(PV_MX in (3, 4)):
                 lane_tok = it * TILE + ts * SLOT_TOKENS + 4 * h
                 vals = []
                 for j in range_constexpr(4):
@@ -1121,13 +1133,22 @@ def compile_pa_decode_pingpong(
                 for v in vals[1:]:
                     mx = fx.maxnumf(mx, v)
                 rm = _row_max2_h(mx)
-                over = mx > state[0] + resc_raw(0)
+                row_valid = rm > neg_inf
                 st = list(state)
+                if const_expr(PV_MX == 4):
+                    rm_exp = row_valid.select(
+                        fx.fma(rm, eff_scale(0), -scaled_ref(state[0], 0)), zero
+                    )
+                    over = row_valid & (
+                        (state[0] <= neg_inf)
+                        | (rm_exp > fx.Float32(MX_RESCALE_LOG2))
+                    )
+                else:
+                    over = mx > state[0] + resc_raw(0)
                 if any_lane(over):
                     st = rescale(st, [mx], [rm])
                 neg_ref = -scaled_ref(st[0], 0)
                 sc_l = eff_scale(0)
-                row_valid = rm > neg_inf
                 x_safe = row_valid.select(fx.fma(rm, sc_l, neg_ref), zero)
                 t = x_safe.to(fx.Int32)
                 floor_i = t - (t.to(fx.Float32) > x_safe).select(
@@ -1138,15 +1159,38 @@ def compile_pa_decode_pingpong(
                 s = (s > fx.Int32(254)).select(fx.Int32(254), s)
                 s = row_valid.select(s, fx.Int32(127))
                 offset = neg_ref + (fx.Int32(127) - s).to(fx.Float32)
-                p = [
-                    fx.Float32(fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast"))
-                    for v in vals
-                ]
-                lane_sum = p[0]
-                for val in p[1:]:
-                    lane_sum = lane_sum + val
-                inv_mult = (s << fx.Int32(23)).bitcast(fx.Float32)
-                st[1] = fx.fma(lane_sum, inv_mult, st[1])
+                if const_expr(PV_MX == 4 and k_stage_next is not None):
+                    k_next_stage, _ = stage_bases(k_stage_next)
+                    n_kk = D // 64
+                    n_k_reads = 2 * n_kk
+                    k_read_at = {
+                        (i * len(vals)) // n_k_reads: i
+                        for i in range_constexpr(n_k_reads)
+                    }
+                    k_raw = [None] * n_k_reads
+                    p = []
+                    for idx, v in enumerate(vals):
+                        p.append(
+                            fx.Float32(
+                                fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast")
+                            )
+                        )
+                        if idx in k_read_at:
+                            ri = k_read_at[idx]
+                            k_raw[ri] = lds.load(
+                                k_next_stage[ri % 2] + k_imm[ri // 2], fx.Int32, 4
+                            )
+                else:
+                    p = [
+                        fx.Float32(fx.exp2(fx.fma(v, sc_l, offset), fastmath="fast"))
+                        for v in vals
+                    ]
+                if const_expr(PV_MX == 3):
+                    lane_sum = p[0]
+                    for val in p[1:]:
+                        lane_sum = lane_sum + val
+                    inv_mult = (s << fx.Int32(23)).bitcast(fx.Float32)
+                    st[1] = fx.fma(lane_sum, inv_mult, st[1])
                 p_words = []
                 for j in range_constexpr(4):
                     lo = fx.rocdl.cvt_pk_fp8_f32(
@@ -1167,6 +1211,16 @@ def compile_pa_decode_pingpong(
                     p_words + [p_buf[0][i] for i in range_constexpr(4, 8)],
                     dtype=fx.Int32,
                 )
+                if const_expr(PV_MX == 4 and k_stage_next is not None):
+                    k_preloaded = [
+                        fx.Vector.from_elements(
+                            [k_raw[2 * kk][i] for i in range_constexpr(4)]
+                            + [k_raw[2 * kk + 1][i] for i in range_constexpr(4)],
+                            dtype=fx.Int32,
+                        )
+                        for kk in range_constexpr(D // 64)
+                    ]
+                    return st, [(p_op, s)], k_preloaded
                 return st, [(p_op, s)]
             lane_tok = it * TILE + ts * SLOT_TOKENS + g * 4
             scores = []
@@ -1301,8 +1355,8 @@ def compile_pa_decode_pingpong(
             _, v_stage = stage_bases(stage)
             pairs = max(CH // 2, 1)
 
-            if const_expr(PV_MX in (2, 3)):
-                num_ml = 2 if PV_MX == 3 else 2 * M
+            if const_expr(PV_MX in (2, 3, 4)):
+                num_ml = 2 if PV_MX in (3, 4) else 2 * M
                 o_acc = [st[num_ml + nb32] for nb32 in range_constexpr(NB32)]
                 v_buf = list(v_buf)
 
@@ -1335,6 +1389,15 @@ def compile_pa_decode_pingpong(
                         scale_a=neutral_e8m0,
                         scale_b=p_scale,
                     )
+                if const_expr(PV_MX == 4):
+                    l_acc = mfma_fp8_32(
+                        st[1],
+                        ones_fp8,
+                        p_op,
+                        scale_a=neutral_e8m0,
+                        scale_b=p_scale,
+                    )
+                    return [st[0], l_acc] + o_acc + v_buf
                 return st[:num_ml] + o_acc + v_buf
 
             o_acc = [
@@ -1534,9 +1597,11 @@ def compile_pa_decode_pingpong(
             return list(state) + list(s_next)
 
         def pipe_step(it, carry, masked):
-            # Software-pipelined pv_mx=3 tile loop: iteration t reads K of t+1
-            # and V of t, overlapping QK(t+1) MFMAs and K LDS reads with
-            # softmax(t) VALU and PV(t).
+            # Software-pipelined pv_mx in (3, 4) tile loop:
+            # - pv_mx == 4: soft(t) interleaves K(t+1) LDS reads, then QK(t+1),
+            #   then PV(t) + l(t) MFMA, so soft(t+1) never waits on QK(t+1) and
+            #   QK(t+1) never waits on K LDS reads.
+            # - pv_mx == 3: QK(t+1), soft(t), PV(t).
             rel = it - t_begin
             state = carry[: STATE + 3]
             s_cur = carry[STATE + 3 :]
@@ -1547,10 +1612,21 @@ def compile_pa_decode_pingpong(
             nxt_stage = smod(rel + LEAD)
             if (issuer == (rel + LEAD) % ISSUERS) & (nxt < t_end):
                 issue(nxt, nxt_stage)
-            s_next = qk(smod(rel + 1))
-            st, p_flat = soft(
-                it, s_cur, state[:STATE], masked, state[STATE : STATE + 1]
-            )
+            if const_expr(PV_MX == 4):
+                st, p_flat, k_preloaded = soft(
+                    it,
+                    s_cur,
+                    state[:STATE],
+                    masked,
+                    state[STATE : STATE + 1],
+                    k_stage_next=smod(rel + 1),
+                )
+                s_next = qk(smod(rel + 1), k_preloaded=k_preloaded)
+            else:
+                s_next = qk(smod(rel + 1))
+                st, p_flat = soft(
+                    it, s_cur, state[:STATE], masked, state[STATE : STATE + 1]
+                )
             out_st = pv(
                 smod(rel), p_flat, st, state[STATE + 1 : STATE + 3]
             )
@@ -1629,9 +1705,13 @@ def compile_pa_decode_pingpong(
         fx.rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
 
-        if const_expr(PV_MX == 3):
+        if const_expr(PV_MX in (3, 4)):
             m_row = final[0] * eff_scale(0)
-            l_row = final[1] + fx.Float32(fx.gpu.shuffle_xor(final[1], 32, WAVE))
+            l_row = (
+                fx.Float32(final[1][0])
+                if const_expr(PV_MX == 4)
+                else final[1] + fx.Float32(fx.gpu.shuffle_xor(final[1], 32, WAVE))
+            )
             m_swap = fx.Float32(fx.gpu.shuffle_xor(m_row, 16, WAVE))
             l_swap = fx.Float32(fx.gpu.shuffle_xor(l_row, 16, WAVE))
             is_m1 = (g & 1) != 0
@@ -1645,10 +1725,10 @@ def compile_pa_decode_pingpong(
                 for sh in (16, 32):
                     lr = lr + fx.Float32(fx.gpu.shuffle_xor(lr, sh, WAVE))
                 l_fin.append(lr)
-        if const_expr(PV_MX in (2, 3)):
+        if const_expr(PV_MX in (2, 3, 4)):
             # Convert O from 32x32x64 accumulator layout to per-(m, nb16) layout
             # once per task via free LDS stage buffers (4 KiB per wave, 32 KiB total).
-            num_ml = 2 if PV_MX == 3 else 2 * M
+            num_ml = 2 if PV_MX in (3, 4) else 2 * M
             o_fin = [[None] * NB for _ in range_constexpr(M)]
             wave_o_base = warp * (32 * 32 * 4)
             for nb32 in range_constexpr(NB32):
