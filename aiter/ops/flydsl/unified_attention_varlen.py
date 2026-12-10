@@ -120,6 +120,10 @@ def _fp8_varlen_mx() -> bool:
     return os.environ.get("AITER_FLYDSL_FP8_VARLEN_MX", "0") == "1"
 
 
+def _fp8_varlen_expcode() -> bool:
+    return os.environ.get("AITER_FLYDSL_FP8_VARLEN_EXPCODE", "0") == "1"
+
+
 def _row_max2_h(x):
     pair_ty = llvm.StructType.get_literal([T.i32, T.i32])
     xb = fx.Float32(x).bitcast(fx.Int32)
@@ -151,7 +155,9 @@ def shared_ptr(elem_ty):
 
 @aot_factory("unified_attention_varlen_tile")
 @cache
-def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
+def compile_tile_kernel(
+    block_size, softmax_scale, kv_dtype="bf16", mx32=False, expcode=None
+):
     """The tile kernel's launch for one page size and scale.
 
     The launch reads an int32 [blocks, 4] query map of (first query row,
@@ -162,6 +168,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
     IS_FP8 = kv_dtype == "fp8"
     MX32 = bool(mx32)
     assert IS_FP8 or not MX32, "mx32 requires kv_dtype='fp8'"
+    EXPCODE = MX32 and (_fp8_varlen_expcode() if expcode is None else bool(expcode))
     # Measurement-only ablation switches for the MX32 path (not for production).
     _ablate_raw = os.environ.get("AITER_FLYDSL_VARLEN_ABLATE", "").strip()
     _ablate = {t.strip() for t in _ablate_raw.split(",") if t.strip()}
@@ -223,6 +230,7 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
         f"pa_decode_pingpong_persist_kv{kv_dtype}_d{D}_v{DV}_bs{block_size}_gqa{GQA}"
         f"_mtp{QLEN}_m{M}r{R}c{CH}_s{STAGES}_direct"
         + ("_mx32_v4" if MX32 else "")
+        + ("_ec" if EXPCODE else "")
         + abl_suffix
     )
     # Online-softmax state: [m (1 for mx32, else M), l (1 for mx32, else M),
@@ -1000,11 +1008,23 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                     # Scalar FMAs: packed FP32 (v_pk_fma_f32) stalled hundreds of cycles beside
                     # the sibling wave's MFMAs (ATT, v2 / v3), as the non-MX path's
                     # no_packed_fp32_attrs anticipates.
+                    if const_expr(EXPCODE):
+                        # Schraudolph fp8 e4m3 code of 2^x is ~ 8x + 55.655;
+                        # guard !row_valid so 8 * NREF_UNSET doesn't overflow to +inf -> NaN.
+                        scale_ec = fx.Float32(8.0) * eff_scale_log2
+                        offset_ec = row_valid.select(
+                            fx.fma(fx.Float32(8.0), offset, fx.Float32(55.655)), zero
+                        )
                     p = []
                     for v in vals:
-                        e = fx.Float32(
-                            fx.exp2(fx.fma(v, eff_scale_log2, offset), fastmath="fast")
-                        )
+                        if const_expr(EXPCODE):
+                            e = fx.Float32(fx.fma(v, scale_ec, offset_ec))
+                        else:
+                            e = fx.Float32(
+                                fx.exp2(
+                                    fx.fma(v, eff_scale_log2, offset), fastmath="fast"
+                                )
+                            )
                         p.append(e)
                         if const_expr(hk is not None):
                             for load in hk.get(len(p) - 1, []):
@@ -1012,22 +1032,37 @@ def compile_tile_kernel(block_size, softmax_scale, kv_dtype="bf16", mx32=False):
                     return p, s
 
                 p, s = exp_scores_mx(st[0], loads)
-                p_words = []
-                for j in range_constexpr(8):
-                    lo = fx.rocdl.cvt_pk_fp8_f32(
-                        T.i32,
-                        p[4 * j + 0],
-                        p[4 * j + 1],
-                        llvm.mlir_undef(T.i32),
-                        False,
-                    )
-                    p_words.append(
-                        fx.Int32(
-                            fx.rocdl.cvt_pk_fp8_f32(
-                                T.i32, p[4 * j + 2], p[4 * j + 3], lo, True
+                if const_expr(EXPCODE):
+                    undef_i32 = llvm.mlir_undef(T.i32)
+                    p_words = [undef_i32] * 8
+                    for b in range_constexpr(4):
+                        b_idx = fx.Int32(b).ir_value()
+                        for j in range_constexpr(8):
+                            p_words[j] = llvm.call_intrinsic(
+                                T.i32,
+                                "llvm.amdgcn.cvt.pk.u8.f32",
+                                [p[4 * j + b].ir_value(), b_idx, p_words[j]],
+                                [],
+                                [],
+                            )
+                    p_words = [fx.Int32(w) for w in p_words]
+                else:
+                    p_words = []
+                    for j in range_constexpr(8):
+                        lo = fx.rocdl.cvt_pk_fp8_f32(
+                            T.i32,
+                            p[4 * j + 0],
+                            p[4 * j + 1],
+                            llvm.mlir_undef(T.i32),
+                            False,
+                        )
+                        p_words.append(
+                            fx.Int32(
+                                fx.rocdl.cvt_pk_fp8_f32(
+                                    T.i32, p[4 * j + 2], p[4 * j + 3], lo, True
+                                )
                             )
                         )
-                    )
                 p_op = fx.Vector.from_elements(p_words, dtype=fx.Int32)
                 return st, [(p_op, s)]
 
@@ -2290,9 +2325,12 @@ def run(
     is_fp8 = k.dtype == torch.float8_e4m3fn
     kv_dtype = "fp8" if is_fp8 else "bf16"
     mx32 = is_fp8 and _fp8_varlen_mx()
+    expcode = mx32 and _fp8_varlen_expcode()
     kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
     _run_compiled(
-        compile_tile_kernel.lazy(k.shape[1], float(softmax_scale), kv_dtype, mx32),
+        compile_tile_kernel.lazy(
+            k.shape[1], float(softmax_scale), kv_dtype, mx32, expcode
+        ),
         ptr_arg(pmax, fx.Float32),
         ptr_arg(psum, fx.Float32),
         flyc.from_c_void_p(fx.Float32, pout_addr),
