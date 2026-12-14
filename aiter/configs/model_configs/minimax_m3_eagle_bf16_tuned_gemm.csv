@@ -157,7 +157,7 @@ gfx950,256,8192,6144,18432,False,torch.bfloat16,torch.bfloat16,False,False,torch
 gfx950,256,8192,9216,6144,False,torch.bfloat16,torch.bfloat16,False,False,asm,10,1,640.7399,_ZN5aiter24bf16gemm_bf16_tn_256x256E,0.0,1447.88,569.5
 gfx950,256,8192,50016,6144,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,1,1,3335.0686,flydsl_hgemm_abf16_wbf16_bf16_t256x256x64x2_ks1_w2x4x1_bias0_ktail0_gm4_pht_gfx950,0.0,1509.65,460.18
 gfx950,256,16384,2304,6144,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,339.0399,native,0.0,1368.15,900.0
-gfx950,256,16384,6144,2048,False,torch.bfloat16,torch.bfloat16,False,False,flydsl,83,1,303.631,flydsl_hgemm_abf16_wbf16_bf16_t256x256x64x2_ks1_w2x4x1_bias0_ktail0_gm4_pht_gfx950,0.0,1357.95,966.97
+gfx950,256,16384,6144,2048,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,304.6791,native,0.0,1353.28,963.64
 gfx950,256,16384,6144,4608,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,614.0018,native,0.0,1510.93,666.03
 gfx950,256,16384,6144,12288,False,torch.bfloat16,torch.bfloat16,False,False,torch,0,0,1582.0014,native,0.0,1563.78,477.23
 gfx950,256,16384,6144,18432,False,torch.bfloat16,torch.bfloat16,False,False,asm,10,1,2407.5911,_ZN5aiter24bf16gemm_bf16_tn_256x256E,0.0,1541.31,428.56
