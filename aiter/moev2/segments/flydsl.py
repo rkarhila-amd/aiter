@@ -664,10 +664,14 @@ def _flydsl_v2_stage2_wrapper(
             target = _stage2_scratch(
                 "target", (token_num, topk, model_dim_runtime), out.dtype, out.device
             )
-        if expert_mask is not None:
-            # EP sorting omits remote and fake routes, so GEMM2 intentionally
-            # leaves their per-route slots unwritten. Zero them before the
-            # masked reduction to prevent speculative loads of stale NaN data.
+        if expert_mask is not None and (
+            _s2_fp4_scatter
+            or os.environ.get("AITER_FLYDSL_SKIP_REDUNDANT_ZERO", "1") == "0"
+        ):
+            # EP sorting omits remote and fake routes; for bf16/fp8/fp4 masked
+            # reduction, moe_reduce.py already uses .select(vk, 0.0) so stale
+            # NaNs in unwritten slots never enter the sum (skipping target.zero_()
+            # saves 69 x ~4.7 us = ~0.33 ms/step on MiMo-V2.6 EP8 decode).
             target.zero_()
     mxfp4_moe_gemm2(
         inter_sorted_quant=_mxfp4_scale_u8(inter_states),
