@@ -2542,7 +2542,10 @@ def _flydsl_moe_stage2_impl(
                 dtype=out.dtype,
                 device=out.device,
             )
-            if expert_mask is not None:
+            # When _run_moe_reduction runs with use_mask=True (expert_mask is not None), moe_reduce.py
+            # explicitly selects 0.0 for masked-out slots (even if unwritten rows hold NaN), so zeroing
+            # gemm2_out here is redundant (69 x ~4.7 us = ~0.33 ms/step on MiMo-V2.6 EP8 decode).
+            if expert_mask is not None and os.environ.get("AITER_FLYDSL_SKIP_REDUNDANT_ZERO", "1") == "0":
                 gemm2_out.zero_()
         flydsl_a16w4_gemm2(
             inter_sorted_bf16=inter_states,
