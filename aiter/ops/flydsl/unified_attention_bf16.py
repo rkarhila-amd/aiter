@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL BF16 routes behind the public unified-attention entry point.
+"""FlyDSL BF16 and FP8 routes behind the public unified-attention entry point.
 
-Validated scope: BF16 paged attention on gfx950 with the linear
+Validated scope: paged attention on gfx950 with the linear
 ``[blocks, page, kv_heads, dim]`` KV cache, the MiMo V2.6 attention geometry
 (Q/K 192, V/output 128, 16 query heads per KV head), page sizes 64 and 128,
-causal full attention and causal sliding windows.
+causal full attention and causal sliding windows, with BF16 Q/output and either
+BF16 KV (descales None) or FP8 (``float8_e4m3fn``) KV with optional scalar
+float32 ``k_descale`` / ``v_descale`` on the uniform and window routes.
 
 - Uniform query length 1 to 8 per sequence, with or without sinks: the
   ping-pong decode kernel, planner and reducer. Without ``explicit``, batches
@@ -34,6 +36,27 @@ varlen kernel. Correctness depends on the ISA, not the SKU: plans read the
 device's CU count. Performance was measured on MI355X only; MI350X is the same
 chip at a lower power cap and clock, and ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
 or ``AITER_UNIFIED_ATTN_FLYDSL=0`` opts out if it regresses there.
+
+``AITER_FLYDSL_FP8_EXPERIMENT`` is a measurement-only knob (comma-separated
+``skip_v_convert``, ``skip_k_convert``, ``skip_v_dma``) for FP8 ping-pong
+kernel cost experiments; outputs are invalid when set, never use in production.
+
+``AITER_FLYDSL_FP8_STAGES`` is a measurement-only knob (2, 3, 4, or 5 with
+``AITER_FLYDSL_FP8_PIPE=1``; default 0 = unchanged) overriding the FP8 ping-pong
+pipeline depth on uniform and window routes.
+
+``AITER_FLYDSL_FP8_QK`` (default 0) enables FP8 Q quantization and
+``v_mfma_f32_16x16x128_f8f6f4`` QK on FP8 uniform and window routes.
+
+``AITER_FLYDSL_FP8_PV`` (default 0) enables MXFP8 P quantization and
+``v_mfma_f32_16x16x128_f8f6f4`` (1) or ``v_mfma_f32_32x32x64_f8f6f4`` (2,
+``CH == 2`` only) PV without V-to-BF16 LDS conversion on FP8 uniform and
+window routes (``CH`` >= 2), or (3, requires ``AITER_FLYDSL_FP8_QK=1`` and
+``CH == 2``, falling back to 2 / 1) ``v_mfma_f32_32x32x64_f8f6f4`` for both
+QK and PV.
+
+``AITER_FLYDSL_FP8_PIPE`` (default 0) enables the software-pipelined tile loop
+for ``pv_mx == 3``.
 
 Compilation: ``softmax_scale`` and the host shapes that pick a route are
 compile-time constants, so each new value compiles (or loads) a kernel.
@@ -156,6 +179,30 @@ def _varlen_enabled() -> bool:
 
 def _varlen_optimized_enabled() -> bool:
     return os.environ.get("AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "1") != "0"
+
+
+def _fp8_experiment() -> str:
+    # Measurement-only knob for FP8 ping-pong kernel ablation (never production).
+    return os.environ.get("AITER_FLYDSL_FP8_EXPERIMENT", "").strip()
+
+
+def _fp8_stages() -> int:
+    # Measurement-only knob for FP8 ping-pong pipeline depth (0 = unchanged).
+    val = os.environ.get("AITER_FLYDSL_FP8_STAGES", "").strip()
+    return int(val) if val else 0
+
+
+def _fp8_qk() -> bool:
+    return os.environ.get("AITER_FLYDSL_FP8_QK", "0") != "0"
+
+
+def _fp8_pv() -> int:
+    val = os.environ.get("AITER_FLYDSL_FP8_PV", "0").strip()
+    return int(val) if val else 0
+
+
+def _fp8_pipe() -> bool:
+    return os.environ.get("AITER_FLYDSL_FP8_PIPE", "0") != "0"
 
 
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
@@ -294,6 +341,8 @@ def _route(
     uniform = (
         1 <= query_length <= _MAX_QUERY_LENGTH and num_tokens == num_seqs * query_length
     )
+    if k.dtype == torch.float8_e4m3fn and not uniform:
+        return None, "fp8 KV is supported on the uniform and window routes only"
     windowed = bool(_sliding_window(window_size))
     if not uniform:
         if not _varlen_enabled():
@@ -363,12 +412,28 @@ def _common_decline(
         return f"requires gfx950, got {arch}"
     if shuffled_kv_cache or k.dim() != 4 or v.dim() != 4:
         return "requires the linear [blocks, page, kv_heads, dim] KV cache"
-    tensors = (("q", q), ("k", k), ("v", v), ("out", out))
-    for name, t in tensors:
-        if t.dtype != torch.bfloat16:
-            return f"requires bfloat16 q/k/v/out, got {name} {t.dtype}"
-    if any(x is not None for x in (q_descale, k_descale, v_descale, q_scales)):
-        return "BF16 route takes no q/k/v descales or q_scales"
+    if q.dtype != torch.bfloat16:
+        return f"requires bfloat16 q/k/v/out, got q {q.dtype}"
+    if out.dtype != torch.bfloat16:
+        return f"requires bfloat16 q/k/v/out, got out {out.dtype}"
+    is_fp8 = k.dtype == torch.float8_e4m3fn and v.dtype == torch.float8_e4m3fn
+    if is_fp8:
+        if q_descale is not None or q_scales is not None:
+            return "fp8 KV route takes no q_descale or q_scales"
+        for name, d in (("k_descale", k_descale), ("v_descale", v_descale)):
+            if d is not None and (
+                d.dtype != torch.float32
+                or d.numel() != 1
+                or not d.is_contiguous()
+                or d.device != q.device
+            ):
+                return f"{name} must be a 1-element float32 tensor on the query device"
+    else:
+        for name, t in (("k", k), ("v", v)):
+            if t.dtype != torch.bfloat16:
+                return f"requires bfloat16 q/k/v/out, got {name} {t.dtype}"
+        if any(x is not None for x in (q_descale, k_descale, v_descale, q_scales)):
+            return "BF16 route takes no q/k/v descales or q_scales"
     if output_scale is not None:
         return "output_scale is not supported"
     if alibi_slopes is not None or qq_bias is not None:
@@ -442,6 +507,16 @@ def _common_decline(
 # knows when a graph or stream dies, so only release_flydsl_resources frees them.
 _WORKSPACES: dict = {}
 _COLD_CAPTURE_WARNED: set = set()
+_UNIT_DESCALE: dict[int, torch.Tensor] = {}
+
+
+def _unit_descale(device: torch.device) -> torch.Tensor:
+    idx = device.index
+    t = _UNIT_DESCALE.get(idx)
+    if t is None:
+        t = torch.ones((), dtype=torch.float32, device=device)
+        _UNIT_DESCALE[idx] = t
+    return t
 
 
 def release_flydsl_resources() -> None:
@@ -463,6 +538,7 @@ def release_flydsl_resources() -> None:
 
     _WORKSPACES.clear()
     _COLD_CAPTURE_WARNED.clear()
+    _UNIT_DESCALE.clear()
     for name, factories in (
         (f"{__package__}.kernels.pa_decode_pingpong", ("compile_pa_decode_pingpong",)),
         (f"{__package__}.kernels.pa_decode_plan", ("compile_query_block_map",)),
@@ -625,6 +701,8 @@ def _unified_attention_varlen(
     explicit,
     query_block=_QUERY_BLOCK,
     uniform=False,
+    k_descale=None,
+    v_descale=None,
 ):
     """Generic varlen launch over pseudo-sequences of ``query_block`` queries.
 
@@ -727,6 +805,35 @@ def _unified_attention_varlen(
                 ptr_arg(psum, fx.Float32),
                 ptr_arg(pout, fx.BFloat16),
             )
+        is_fp8 = k.dtype == torch.float8_e4m3fn
+        kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
+        extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
+        if is_fp8:
+            if _fp8_qk():
+                extra_compile["qk_fp8"] = True
+            pv_mode = _fp8_pv()
+            if pv_mode:
+                extra_compile["pv_mx"] = pv_mode
+            if _fp8_pipe():
+                extra_compile["pipeline"] = True
+            fp8_exp = _fp8_experiment()
+            if fp8_exp:
+                extra_compile["fp8_experiment"] = fp8_exp
+            fp8_st = _fp8_stages()
+            if fp8_st > 0:
+                extra_compile["fp8_stages"] = fp8_st
+        extra_args = (
+            (
+                ptr_arg(
+                    _unit_descale(dev) if k_descale is None else k_descale, fx.Float32
+                ),
+                ptr_arg(
+                    _unit_descale(dev) if v_descale is None else v_descale, fx.Float32
+                ),
+            )
+            if is_fp8
+            else ()
+        )
         compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
@@ -736,13 +843,14 @@ def _unified_attention_varlen(
             softmax_scale=float(softmax_scale),
             varlen=True,
             direct_output=bool(direct),
+            **extra_compile,
         )
         _run_compiled(
             compiled,
             *partials,
             ptr_arg(q, fx.BFloat16),
-            ptr_arg(k, fx.BFloat16),
-            ptr_arg(v, fx.BFloat16),
+            ptr_arg(k, kv_elem),
+            ptr_arg(v, kv_elem),
             ptr_arg(block_table, fx.Int32),
             # Read only by the direct-output specialization.
             ptr_arg(out, fx.BFloat16) if direct else null_f32,
@@ -753,6 +861,7 @@ def _unified_attention_varlen(
             ptr_arg(plan.work_info, fx.Int32),
             capacity,
             ptr_arg(query_map, fx.Int32),
+            *extra_args,
             stream,
         )
         if direct:
@@ -804,6 +913,8 @@ def _unified_attention_uniform(
     sinks,
     explicit,
     query_length,
+    k_descale=None,
+    v_descale=None,
 ):
     """Sequence s owns query rows [s * query_length, (s + 1) * query_length):
     the plan reads ``seqused_k`` directly and no query map is built. The
@@ -859,6 +970,35 @@ def _unified_attention_uniform(
         live_task_upper_bound = num_kv_heads * min(
             capacity, num_seqs * -(-int(max_seqlen_k) // _PLAN_TILE_TOKENS)
         )
+        is_fp8 = k.dtype == torch.float8_e4m3fn
+        kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
+        extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
+        if is_fp8:
+            if _fp8_qk():
+                extra_compile["qk_fp8"] = True
+            pv_mode = _fp8_pv()
+            if pv_mode:
+                extra_compile["pv_mx"] = pv_mode
+            if _fp8_pipe():
+                extra_compile["pipeline"] = True
+            fp8_exp = _fp8_experiment()
+            if fp8_exp:
+                extra_compile["fp8_experiment"] = fp8_exp
+            fp8_st = _fp8_stages()
+            if fp8_st > 0:
+                extra_compile["fp8_stages"] = fp8_st
+        extra_args = (
+            (
+                ptr_arg(
+                    _unit_descale(dev) if k_descale is None else k_descale, fx.Float32
+                ),
+                ptr_arg(
+                    _unit_descale(dev) if v_descale is None else v_descale, fx.Float32
+                ),
+            )
+            if is_fp8
+            else ()
+        )
         compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
@@ -868,6 +1008,7 @@ def _unified_attention_uniform(
             softmax_scale=float(softmax_scale),
             # One CTA per CU: fuse task pairs when live tasks can exceed the CUs.
             pair_ctas=live_task_upper_bound > num_cu,
+            **extra_compile,
         )
         null_f32 = flyc.from_c_void_p(fx.Float32, 0)
         _run_compiled(
@@ -876,8 +1017,8 @@ def _unified_attention_uniform(
             ptr_arg(psum, fx.Float32),
             ptr_arg(pout, fx.BFloat16),
             ptr_arg(q, fx.BFloat16),
-            ptr_arg(k, fx.BFloat16),
-            ptr_arg(v, fx.BFloat16),
+            ptr_arg(k, kv_elem),
+            ptr_arg(v, kv_elem),
             ptr_arg(block_table, fx.Int32),
             # Unread: this route writes partials for the reducer.
             null_f32,
@@ -889,6 +1030,7 @@ def _unified_attention_uniform(
             capacity,
             # Uniform query rows: the query map is unread.
             ptr_arg(plan.work_info, fx.Int32),
+            *extra_args,
             stream,
         )
         output = out.as_strided(
@@ -944,6 +1086,8 @@ def _unified_attention_window(
     window,
     sinks,
     explicit,
+    k_descale=None,
+    v_descale=None,
 ):
     """One CTA per (sequence, KV head) over its window; writes out directly.
 
@@ -1008,6 +1152,35 @@ def _unified_attention_window(
             contexts = seqused_k
             grid_seqs = num_seqs * (query_length // cta_queries)
         sink_dtype = None if sinks is None else _SINK_DTYPES[sinks.dtype]
+        is_fp8 = k.dtype == torch.float8_e4m3fn
+        kv_elem = fx.Uint8 if is_fp8 else fx.BFloat16
+        extra_compile = {"kv_dtype": "fp8"} if is_fp8 else {}
+        if is_fp8:
+            if _fp8_qk():
+                extra_compile["qk_fp8"] = True
+            pv_mode = _fp8_pv()
+            if pv_mode:
+                extra_compile["pv_mx"] = pv_mode
+            if _fp8_pipe():
+                extra_compile["pipeline"] = True
+            fp8_exp = _fp8_experiment()
+            if fp8_exp:
+                extra_compile["fp8_experiment"] = fp8_exp
+            fp8_st = _fp8_stages()
+            if fp8_st > 0:
+                extra_compile["fp8_stages"] = fp8_st
+        extra_args = (
+            (
+                ptr_arg(
+                    _unit_descale(dev) if k_descale is None else k_descale, fx.Float32
+                ),
+                ptr_arg(
+                    _unit_descale(dev) if v_descale is None else v_descale, fx.Float32
+                ),
+            )
+            if is_fp8
+            else ()
+        )
         compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
@@ -1019,6 +1192,7 @@ def _unified_attention_window(
             window=window,
             sink_dtype=sink_dtype,
             seq_query_length=query_length or 0,
+            **extra_compile,
         )
         sink_arg = ptr_arg(contexts, fx.Int32)
         if sinks is not None:
@@ -1030,8 +1204,8 @@ def _unified_attention_window(
             compiled,
             ptr_arg(out, fx.BFloat16),
             ptr_arg(q, fx.BFloat16),
-            ptr_arg(k, fx.BFloat16),
-            ptr_arg(v, fx.BFloat16),
+            ptr_arg(k, kv_elem),
+            ptr_arg(v, kv_elem),
             ptr_arg(block_table, fx.Int32),
             int(block_table.shape[1]),
             int(q.stride(0)),
@@ -1041,6 +1215,7 @@ def _unified_attention_window(
             ptr_arg(query_map, fx.Int32),
             grid_seqs,
             num_kv_heads,
+            *extra_args,
             torch.cuda.current_stream(dev),
         )
     return out
@@ -1138,6 +1313,8 @@ def unified_attention_flydsl(
             min(_sliding_window(window_size), 1 << 30),
             sinks,
             explicit,
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
     if route == "varlen":
         num_cu = _num_cu(q.device.index)
@@ -1191,6 +1368,8 @@ def unified_attention_flydsl(
             explicit,
             query_block=int(max_seqlen_q),
             uniform=True,
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
     return _unified_attention_uniform(
         q,
@@ -1204,4 +1383,6 @@ def unified_attention_flydsl(
         sinks,
         explicit,
         int(max_seqlen_q),
+        k_descale=k_descale,
+        v_descale=v_descale,
     )
