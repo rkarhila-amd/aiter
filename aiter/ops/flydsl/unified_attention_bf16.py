@@ -341,9 +341,9 @@ def _route(
     uniform = (
         1 <= query_length <= _MAX_QUERY_LENGTH and num_tokens == num_seqs * query_length
     )
-    if k.dtype == torch.float8_e4m3fn and not uniform:
-        return None, "fp8 KV is supported on the uniform and window routes only"
     windowed = bool(_sliding_window(window_size))
+    if k.dtype == torch.float8_e4m3fn and not uniform and windowed:
+        return None, "fp8 KV is not supported on windowed varlen"
     if not uniform:
         if not _varlen_enabled():
             return None, (
@@ -371,6 +371,22 @@ def _route(
         return None, f"requires max_seqlen_q >= 1, got {query_length}"
     if not windowed and _pseudo_capacity(num_tokens, num_seqs) > _MAX_PSEUDO_SEQS:
         return None, f"{num_tokens} query tokens exceed the varlen planner"
+    if not windowed and k.dtype == torch.float8_e4m3fn:
+        if not _varlen_optimized_eligible(q, k, out, max_seqlen_k):
+            return (
+                None,
+                "fp8 KV varlen requires the optimized varlen route (page 128, 1 KV head, max_seqlen_k >= 4096, canonical out)",
+            )
+        num_cu = _num_cu(q.device.index)
+        if (
+            num_cu != 256
+            or _varlen_optimized_spec(q, k, out, num_seqs, max_seqlen_k, num_cu)
+            is None
+        ):
+            return (
+                None,
+                "fp8 KV varlen requires 256 CUs and at least 2 query blocks per CU",
+            )
     return ("window_varlen" if windowed else "varlen"), None
 
 
@@ -657,10 +673,13 @@ def _unified_attention_varlen_optimized(
     num_cu,
     spec,
     explicit,
+    k_descale=None,
+    v_descale=None,
 ):
     from . import unified_attention_varlen
 
     need = spec[0]
+    is_fp8 = k.dtype == torch.float8_e4m3fn
     with torch.cuda.device(q.device):
         workspace = _workspace(
             q,
@@ -685,6 +704,12 @@ def _unified_attention_varlen_optimized(
             workspace,
             num_cu,
             spec,
+            k_descale=(_unit_descale(q.device) if k_descale is None else k_descale)
+            if is_fp8
+            else None,
+            v_descale=(_unit_descale(q.device) if v_descale is None else v_descale)
+            if is_fp8
+            else None,
         )
 
 
@@ -1334,6 +1359,8 @@ def unified_attention_flydsl(
                 num_cu,
                 spec,
                 explicit,
+                k_descale=k_descale,
+                v_descale=v_descale,
             )
         return _unified_attention_varlen(
             q,
